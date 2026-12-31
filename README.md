@@ -98,6 +98,27 @@ let glb_bytes: Vec<u8> = gltf_glb.write_glb(doc, .Some(bin_payload))?
 | External filesystem loading / image decoding | Out of core scope | Pure core (`caps: []`); callers resolve external URIs & decode PNG/JPEG bytes at the host boundary |
 | Khronos `KHR_*` / `EXT_*` typed extension structs | Phase 2 | Unknown `extensions`/`extras` objects are strictly validated & skipped during parse; `extensionsUsed`/`extensionsRequired` preserved |
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `gltf` 1.4.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`9680924567168957233`), ABBA interleaving, and `5×` liveness gates. Full harness and all 134 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 128-gltf-glb Benchmark Workload (Khronos glTF 2.0 + GLB Parse, Validate & Binary Geometry Read)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.108 ms/call | 0.163 ms/call | **Blood 1.51× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2480 KiB | 2464 KiB | +1% |
+| **Native ELF binary** (stripped release) | 603.5 KiB | 732.8 KiB | -18% |
+| **Release build time** (cold) | 4.7s | 18.4s | 3.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.264 ms/call | 0.432 ms/call | **Blood 1.64× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 471.8 KiB / **118.9 KiB** | 394.3 KiB / 110.2 KiB | +8% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 148.3 KiB / **62.9 KiB** | 281.9 KiB / 102.3 KiB | -39% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (2.15s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.51× faster natively** (`0.108 ms` vs `0.163 ms`) and **Blood is 1.64× faster in WASM32** (-39% `Oz` gz), with `0 unsafe`, `caps: []`, -18% native ELF, and +1% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Credits
 
 Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
