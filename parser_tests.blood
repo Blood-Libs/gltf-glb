@@ -1,0 +1,339 @@
+/// Unit tests for the streaming glTF 2.0 JSON parser, `Transform` math, and `data:` base64 URIs.
+namespace gltf_glb
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "parse_minimal_asset_and_metadata" {
+    let raw: str = """
+    {
+      "asset": {
+        "version": "2.0",
+        "minVersion": "2.0",
+        "generator": "gltf_glb test suite",
+        "copyright": "MIT"
+      },
+      "extensionsUsed": ["KHR_materials_unlit"]
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    assert doc.asset.version == "2.0"
+    assert doc.asset.min_version == .Some("2.0")
+    assert doc.asset.generator == .Some("gltf_glb test suite")
+    assert doc.asset.copyright == .Some("MIT")
+    assert doc.extensions_used.len() == 1u64
+    assert doc.extensions_used[0u64] == "KHR_materials_unlit"
+    assert doc.extensions_required.is_empty()
+}
+
+test "parse_scene_nodes_and_transform_decompose_roundtrip" {
+    let raw: str = """
+    {
+      "asset": { "version": "2.0" },
+      "scene": 0,
+      "scenes": [{ "name": "Main", "nodes": [0] }],
+      "nodes": [
+        {
+          "name": "Root",
+          "children": [1],
+          "translation": [1.5, -2.0, 4.0],
+          "rotation": [0.0, 0.0, 0.0, 1.0],
+          "scale": [2.0, 0.5, -1.0]
+        },
+        {
+          "name": "MatNode",
+          "matrix": [1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  3, 4, 5, 1]
+        }
+      ]
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    assert doc.scene == .Some(0u32)
+    assert doc.scenes.len() == 1u64
+    assert doc.nodes.len() == 2u64
+
+    // TRS -> matrix -> decomposed roundtrip
+    let t0: Transform = doc.nodes[0u64].transform()
+    let m0: [f64; 16] = t0.matrix()
+    assert approx_eq(m0[0u64], 2.0, 1e-9)
+    assert approx_eq(m0[5u64], 0.5, 1e-9)
+    assert approx_eq(m0[10u64], -1.0, 1e-9)
+    assert approx_eq(m0[12u64], 1.5, 1e-9)
+    assert approx_eq(m0[13u64], -2.0, 1e-9)
+    assert approx_eq(m0[14u64], 4.0, 1e-9)
+
+    let (tr, rot, sc) = Transform.Matrix { matrix: m0 }.decomposed()
+    assert approx_eq(tr[0u64], 1.5, 1e-6)
+    assert approx_eq(tr[1u64], -2.0, 1e-6)
+    assert approx_eq(tr[2u64], 4.0, 1e-6)
+    assert approx_eq(sc[0u64], 2.0, 1e-6)
+    assert approx_eq(sc[1u64], 0.5, 1e-6)
+    assert approx_eq(sc[2u64], -1.0, 1e-6)
+    let recomposed: [f64; 16] = Transform.Decomposed {
+        translation: tr,
+        rotation: rot,
+        scale: sc,
+    }.matrix()
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert approx_eq(recomposed[k], m0[k], 1e-6)
+        k += 1u64
+    }
+
+    // 90-degree rotation around Y axis: q = (0, sin(pi/4), 0, cos(pi/4))
+    let s45: f64 = std.f64.sqrt(0.5)
+    let q_rot: Transform = Transform.Decomposed {
+        translation: [10.0, -3.0, 2.0],
+        rotation: [0.0, s45, 0.0, s45],
+        scale: [1.0, 2.0, 3.0],
+    }
+    let mq: [f64; 16] = q_rot.matrix()
+    let (qt, qr, qs) = Transform.Matrix { matrix: mq }.decomposed()
+    let mq2: [f64; 16] = Transform.Decomposed { translation: qt, rotation: qr, scale: qs }.matrix()
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert approx_eq(mq2[j], mq[j], 1e-6)
+        j += 1u64
+    }
+
+    // Matrix node decomposed
+    let (t1, _r1, s1) = doc.nodes[1u64].transform().decomposed()
+    assert approx_eq(t1[0u64], 3.0, 1e-9) && approx_eq(t1[1u64], 4.0, 1e-9) && approx_eq(t1[2u64], 5.0, 1e-9)
+    assert approx_eq(s1[0u64], 1.0, 1e-9) && approx_eq(s1[1u64], 1.0, 1e-9) && approx_eq(s1[2u64], 1.0, 1e-9)
+}
+
+test "parse_meshes_all_semantics_and_morph_targets" {
+    let raw: str = """
+    {
+      "asset": { "version": "2.0" },
+      "buffers": [{ "byteLength": 256 }],
+      "bufferViews": [
+        { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 },
+        { "buffer": 0, "byteOffset": 36, "byteLength": 48, "target": 34962 },
+        { "buffer": 0, "byteOffset": 84, "byteLength": 24, "target": 34962 },
+        { "buffer": 0, "byteOffset": 108, "byteLength": 12, "target": 34962 },
+        { "buffer": 0, "byteOffset": 120, "byteLength": 6, "target": 34963 }
+      ],
+      "accessors": [
+        { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,1] },
+        { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC4" },
+        { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+        { "bufferView": 3, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": true },
+        { "bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR" }
+      ],
+      "meshes": [{
+        "name": "FullMesh",
+        "weights": [0.25],
+        "primitives": [{
+          "mode": 4,
+          "indices": 4,
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 0,
+            "TANGENT": 1,
+            "TEXCOORD_0": 2,
+            "COLOR_0": 3,
+            "JOINTS_0": 3,
+            "WEIGHTS_0": 1,
+            "_BATCHID": 0
+          },
+          "targets": [{ "POSITION": 0, "NORMAL": 0, "TANGENT": 0 }]
+        }]
+      }]
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    assert doc.meshes.len() == 1u64
+    assert doc.meshes[0u64].name == .Some("FullMesh")
+    assert doc.meshes[0u64].weights.len() == 1u64
+    let p: Primitive = doc.meshes[0u64].primitives[0u64].clone()
+    assert p.mode is .Triangles
+    assert p.indices == .Some(4u32)
+    assert p.position_accessor() == .Some(0u32)
+    assert p.normal_accessor() == .Some(0u32)
+    assert p.texcoord_accessor(0u32) == .Some(2u32)
+    assert p.attribute(.Tangent) == .Some(1u32)
+    assert p.attribute(.Color(0u32)) == .Some(3u32)
+    assert p.attribute(.Joints(0u32)) == .Some(3u32)
+    assert p.attribute(.Weights(0u32)) == .Some(1u32)
+    assert p.attribute(.Custom("_BATCHID")) == .Some(0u32)
+    assert p.targets.len() == 1u64
+    assert p.targets[0u64].position == .Some(0u32)
+}
+
+test "parse_gltf_auto_detect_glb_and_json" {
+    let raw: str = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"auto\"}}"
+    let d1: GltfDocument = parse_gltf(raw)?
+    let d1v: GltfDocument = parse_gltf_validated(raw)?
+    assert d1 == d1v
+    assert d1.asset.generator == .Some("auto")
+
+    let glb: Vec<u8> = write_glb(d1, .None)?
+    let d2: GltfDocument = parse_gltf(glb.view_of())?
+    let d2v: GltfDocument = parse_gltf_validated(glb.view_of())?
+    assert d2 == d1
+    assert d2v == d1
+}
+
+test "parse_pbr_materials_textures_samplers_and_images" {
+    let raw: str = """
+    {
+      "asset": { "version": "2.0" },
+      "buffers": [{ "byteLength": 16 }],
+      "bufferViews": [{ "buffer": 0, "byteLength": 16 }],
+      "images": [
+        { "name": "Albedo", "bufferView": 0, "mimeType": "image/png" },
+        { "uri": "normal.jpg" }
+      ],
+      "samplers": [
+        { "name": "LinearRepeat", "magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 33071 }
+      ],
+      "textures": [
+        { "sampler": 0, "source": 0, "name": "Tex0" },
+        { "source": 1 }
+      ],
+      "materials": [{
+        "name": "MetalGold",
+        "pbrMetallicRoughness": {
+          "baseColorFactor": [1.0, 0.75, 0.25, 1.0],
+          "baseColorTexture": { "index": 0, "texCoord": 1 },
+          "metallicFactor": 0.75,
+          "roughnessFactor": 0.25,
+          "metallicRoughnessTexture": { "index": 0 }
+        },
+        "normalTexture": { "index": 1, "texCoord": 0, "scale": 0.5 },
+        "occlusionTexture": { "index": 0, "strength": 0.75 },
+        "emissiveTexture": { "index": 1 },
+        "emissiveFactor": [0.125, 0.25, 0.5],
+        "alphaMode": "MASK",
+        "alphaCutoff": 0.25,
+        "doubleSided": true
+      }]
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    assert doc.materials.len() == 1u64
+    let mat: view Material = doc.materials[0u64]
+    assert mat.name == .Some("MetalGold")
+    assert mat.pbr_metallic_roughness.metallic_factor == 0.75
+    assert mat.pbr_metallic_roughness.roughness_factor == 0.25
+    assert mat.pbr_metallic_roughness.base_color_factor[1u64] == 0.75
+    assert mat.pbr_metallic_roughness.base_color_texture == .Some(TextureInfo { index: 0u32, tex_coord: 1u32 })
+    assert mat.normal_texture == .Some(NormalTextureInfo { index: 1u32, tex_coord: 0u32, scale: 0.5 })
+    assert mat.occlusion_texture == .Some(OcclusionTextureInfo { index: 0u32, tex_coord: 0u32, strength: 0.75 })
+    assert mat.alpha_mode is .Mask
+    assert mat.alpha_cutoff == 0.25
+    assert mat.double_sided
+    assert doc.samplers[0u64].mag_filter == .Some(.Linear)
+    assert doc.samplers[0u64].min_filter == .Some(.LinearMipmapLinear)
+    assert doc.samplers[0u64].wrap_t is .ClampToEdge
+}
+
+test "parse_cameras_skins_animations_and_unknown_fields" {
+    let raw: str = """
+    {
+      "asset": { "version": "2.0", "extras": { "build": 42, "tags": ["a", "b"] } },
+      "buffers": [{ "byteLength": 128 }],
+      "bufferViews": [
+        { "buffer": 0, "byteOffset": 0, "byteLength": 64 },
+        { "buffer": 0, "byteOffset": 64, "byteLength": 16 },
+        { "buffer": 0, "byteOffset": 80, "byteLength": 48 }
+      ],
+      "accessors": [
+        { "bufferView": 0, "componentType": 5126, "count": 1, "type": "MAT4" },
+        { "bufferView": 1, "componentType": 5126, "count": 4, "type": "SCALAR" },
+        { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC3" }
+      ],
+      "cameras": [
+        { "name": "MainCam", "type": "perspective", "perspective": { "aspectRatio": 1.5, "yfov": 0.75, "zfar": 100.0, "znear": 0.125 } },
+        { "name": "HudCam", "type": "orthographic", "orthographic": { "xmag": 2.0, "ymag": 2.0, "zfar": 50.0, "znear": 0.5 } }
+      ],
+      "nodes": [
+        { "name": "Joint0", "translation": [0.0, 0.0, 0.0], "camera": 0, "skin": 0 }
+      ],
+      "skins": [
+        { "name": "Rig", "inverseBindMatrices": 0, "skeleton": 0, "joints": [0] }
+      ],
+      "animations": [{
+        "name": "Slide",
+        "samplers": [
+          { "input": 1, "interpolation": "STEP", "output": 2 },
+          { "input": 1, "interpolation": "CUBICSPLINE", "output": 2 }
+        ],
+        "channels": [
+          { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+          { "sampler": 1, "target": { "node": 0, "path": "scale" } }
+        ]
+      }],
+      "extras": { "nested": { "ok": true } }
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    assert doc.cameras.len() == 2u64
+    assert doc.cameras[0u64].projection is .Perspective(_)
+    assert doc.cameras[1u64].projection is .Orthographic(_)
+    assert doc.skins.len() == 1u64
+    assert doc.skins[0u64].joints.len() == 1u64
+    assert doc.animations.len() == 1u64
+    assert doc.animations[0u64].samplers[0u64].interpolation is .Step
+    assert doc.animations[0u64].samplers[1u64].interpolation is .CubicSpline
+    assert doc.animations[0u64].channels[0u64].target.path is .Translation
+    assert doc.animations[0u64].channels[1u64].target.path is .Scale
+}
+
+test "parse_embedded_data_uri_base64_buffer" {
+    // 12 bytes representing 3 little-endian u32s: 1, 2, 3 -> base64: "AQAAAAIAAAADAAAA"
+    let raw: str = """
+    {
+      "asset": { "version": "2.0" },
+      "buffers": [{
+        "byteLength": 12,
+        "uri": "data:application/octet-stream;base64,AQAAAAIAAAADAAAA"
+      }],
+      "bufferViews": [{ "buffer": 0, "byteLength": 12 }],
+      "accessors": [{ "bufferView": 0, "componentType": 5125, "count": 3, "type": "SCALAR" }]
+    }
+    """
+    let doc: GltfDocument = parse_gltf_str(raw)?
+    validate(doc)?
+    let resolved: Vec<u8> = resolve_buffer_bytes(doc, 0u32, .None)?
+    assert resolved.len() == 12u64
+    let indices: Vec<u32> = read_indices_u32(doc, 0u32, resolved.view_of())?
+    assert indices.len() == 3u64
+    assert indices[0u64] == 1u32 && indices[1u64] == 2u32 && indices[2u64] == 3u32
+
+    // Bad data URI rejected cleanly
+    let r_bad: Result<Vec<u8>, GltfError> = try decode_data_uri("http://example.com/a.bin")
+    assert r_bad is .Err(GltfError.InvalidDataUri { .. })
+    let r_b64: Result<Vec<u8>, GltfError> = try decode_data_uri("data:application/octet-stream;base64,%%%")
+    assert r_b64 is .Err(GltfError.InvalidBase64 { .. })
+}
+
+test "parse_rejects_bad_json_missing_asset_and_invalid_enums" {
+    let r1: Result<GltfDocument, GltfError> = try parse_gltf_str("{}")
+    assert r1 is .Err(GltfError.MissingRequiredField { section: .Root, .. })
+
+    let r2: Result<GltfDocument, GltfError> = try parse_gltf_str("{\"asset\":{\"version\":\"2.0\"}} trailing")
+    assert r2 is .Err(GltfError.JsonSyntax { .. })
+
+    let r3: Result<GltfDocument, GltfError> = try parse_gltf_str(
+        "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":9999,\"count\":1,\"type\":\"SCALAR\"}]}"
+    )
+    assert r3 is .Err(GltfError.InvalidEnumValue { section: .Accessor, .. })
+
+    let r4: Result<GltfDocument, GltfError> = try parse_gltf_str(
+        "{\"asset\":{\"version\":\"2.0\"},\"materials\":[{\"alphaMode\":\"INVALID\"}]}"
+    )
+    assert r4 is .Err(GltfError.InvalidEnumString { section: .Material, .. })
+
+    let r5: Result<GltfDocument, GltfError> = try parse_gltf_str(
+        "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"translation\":[1,2]}]}"
+    )
+    assert r5 is .Err(GltfError.InvalidArrayLength { section: .Node, expected: 3u32, got: 2u32, .. })
+}

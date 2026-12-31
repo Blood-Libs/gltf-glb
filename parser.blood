@@ -1,0 +1,1811 @@
+/// Streaming Khronos glTF 2.0 JSON pull parser built directly on `std.json.Pull`
+/// (zero intermediate `std.json.Value` AST) plus RFC 2397 `data:` base64 URI decoder.
+namespace gltf_glb
+
+// ---------------------------------------------------------------------------
+// Pull parser error-mapping helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn pull_enter_object(mut p: std.json.Pull) fails { GltfError } {
+    try { p.enter_object()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_enter_array(mut p: std.json.Pull) fails { GltfError } {
+    try { p.enter_array()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_next_elem(mut p: std.json.Pull) -> Option<std.json.Kind> fails { GltfError } {
+    try { p.next_elem_kind()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_next_key(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+) -> Option<[u8]> from { p, scratch } fails { GltfError } {
+    try { p.next_field_key_bytes(mut scratch)? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_u64(mut p: std.json.Pull) -> u64 fails { GltfError } {
+    try { p.read_u64()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_u32(mut p: std.json.Pull) -> u32 fails { GltfError } {
+    let off: u64 = p.offset()
+    let v: u64 = pull_u64(mut p)?
+    if v > std.u32.MAX.to_u64() {
+        fail GltfError.JsonSyntax { offset: off }
+    }
+    v.to_u32()
+}
+
+@inline(always)
+priv fn pull_f64(mut p: std.json.Pull) -> f64 fails { GltfError } {
+    try { p.read_f64()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_bool(mut p: std.json.Pull) -> bool fails { GltfError } {
+    try { p.read_bool()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_str(mut p: std.json.Pull) -> str fails { GltfError } {
+    try { p.read_str()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_str_bytes(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+) -> [u8] from { p, scratch } fails { GltfError } {
+    try { p.read_str_bytes(mut scratch)? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+@inline(always)
+priv fn pull_skip(mut p: std.json.Pull) fails { GltfError } {
+    try { p.skip_value()? } catch {
+        std.json.Bad { at, .. } => fail GltfError.JsonSyntax { offset: at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive array parsers
+// ---------------------------------------------------------------------------
+
+priv fn pull_u32_vec(mut p: std.json.Pull) -> Vec<u32> fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: Vec<u32> = []
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        out.push(pull_u32(mut p)?)
+    }
+    out
+}
+
+priv fn pull_f64_vec(mut p: std.json.Pull) -> Vec<f64> fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: Vec<f64> = []
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        out.push(pull_f64(mut p)?)
+    }
+    out
+}
+
+priv fn pull_str_vec(mut p: std.json.Pull) -> Vec<str> fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: Vec<str> = []
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        out.push(pull_str(mut p)?)
+    }
+    out
+}
+
+priv fn pull_f64_arr3(mut p: std.json.Pull, section: Section, idx: u32) -> [f64; 3] fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: [f64; 3] = [0.0; 3]
+    let count: u32 = 0u32
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        let v: f64 = pull_f64(mut p)?
+        if count < 3u32 {
+            out[count.to_u64()] = v
+        }
+        count += 1u32
+    }
+    if count != 3u32 {
+        fail GltfError.InvalidArrayLength { section, index: idx, expected: 3u32, got: count }
+    }
+    out
+}
+
+priv fn pull_f64_arr4(mut p: std.json.Pull, section: Section, idx: u32) -> [f64; 4] fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: [f64; 4] = [0.0; 4]
+    let count: u32 = 0u32
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        let v: f64 = pull_f64(mut p)?
+        if count < 4u32 {
+            out[count.to_u64()] = v
+        }
+        count += 1u32
+    }
+    if count != 4u32 {
+        fail GltfError.InvalidArrayLength { section, index: idx, expected: 4u32, got: count }
+    }
+    out
+}
+
+priv fn pull_f64_arr16(mut p: std.json.Pull, section: Section, idx: u32) -> [f64; 16] fails { GltfError } {
+    pull_enter_array(mut p)?
+    let out: [f64; 16] = [0.0; 16]
+    let count: u32 = 0u32
+    loop {
+        let .Some(_) = pull_next_elem(mut p)? else { break }
+        let v: f64 = pull_f64(mut p)?
+        if count < 16u32 {
+            out[count.to_u64()] = v
+        }
+        count += 1u32
+    }
+    if count != 16u32 {
+        fail GltfError.InvalidArrayLength { section, index: idx, expected: 16u32, got: count }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Key classifiers (zero-alloc, lets key borrow end before consuming value)
+// ---------------------------------------------------------------------------
+
+priv fn classify_root_key(k: [u8]) -> u8 {
+    match k.len() {
+        5u64 => {
+            if bytes_eq_str(k, "asset") { 1u8 }
+            else if bytes_eq_str(k, "scene") { 2u8 }
+            else if bytes_eq_str(k, "nodes") { 4u8 }
+            else if bytes_eq_str(k, "skins") { 14u8 }
+            else { 0u8 }
+        },
+        6u64 => {
+            if bytes_eq_str(k, "scenes") { 3u8 }
+            else if bytes_eq_str(k, "meshes") { 5u8 }
+            else if bytes_eq_str(k, "images") { 12u8 }
+            else { 0u8 }
+        },
+        7u64 => {
+            if bytes_eq_str(k, "buffers") { 8u8 }
+            else if bytes_eq_str(k, "cameras") { 13u8 }
+            else { 0u8 }
+        },
+        8u64 => {
+            if bytes_eq_str(k, "textures") { 10u8 }
+            else if bytes_eq_str(k, "samplers") { 11u8 }
+            else { 0u8 }
+        },
+        9u64 => {
+            if bytes_eq_str(k, "accessors") { 6u8 }
+            else if bytes_eq_str(k, "materials") { 9u8 }
+            else { 0u8 }
+        },
+        10u64 => if bytes_eq_str(k, "animations") { 15u8 } else { 0u8 },
+        11u64 => if bytes_eq_str(k, "bufferViews") { 7u8 } else { 0u8 },
+        14u64 => if bytes_eq_str(k, "extensionsUsed") { 16u8 } else { 0u8 },
+        18u64 => if bytes_eq_str(k, "extensionsRequired") { 17u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_asset_key(k: [u8]) -> u8 {
+    match k.len() {
+        7u64 => if bytes_eq_str(k, "version") { 1u8 } else { 0u8 },
+        9u64 => {
+            if bytes_eq_str(k, "generator") { 3u8 }
+            else if bytes_eq_str(k, "copyright") { 4u8 }
+            else { 0u8 }
+        },
+        10u64 => if bytes_eq_str(k, "minVersion") { 2u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_scene_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 2u8 } else { 0u8 },
+        5u64 => if bytes_eq_str(k, "nodes") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_node_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => {
+            if bytes_eq_str(k, "skin") { 3u8 }
+            else if bytes_eq_str(k, "mesh") { 5u8 }
+            else if bytes_eq_str(k, "name") { 10u8 }
+            else { 0u8 }
+        },
+        5u64 => if bytes_eq_str(k, "scale") { 7u8 } else { 0u8 },
+        6u64 => {
+            if bytes_eq_str(k, "camera") { 1u8 }
+            else if bytes_eq_str(k, "matrix") { 4u8 }
+            else { 0u8 }
+        },
+        7u64 => if bytes_eq_str(k, "weights") { 9u8 } else { 0u8 },
+        8u64 => {
+            if bytes_eq_str(k, "children") { 2u8 }
+            else if bytes_eq_str(k, "rotation") { 6u8 }
+            else { 0u8 }
+        },
+        11u64 => if bytes_eq_str(k, "translation") { 8u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_mesh_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 3u8 } else { 0u8 },
+        7u64 => if bytes_eq_str(k, "weights") { 2u8 } else { 0u8 },
+        10u64 => if bytes_eq_str(k, "primitives") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_prim_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "mode") { 4u8 } else { 0u8 },
+        7u64 => {
+            if bytes_eq_str(k, "indices") { 2u8 }
+            else if bytes_eq_str(k, "targets") { 5u8 }
+            else { 0u8 }
+        },
+        8u64 => if bytes_eq_str(k, "material") { 3u8 } else { 0u8 },
+        10u64 => if bytes_eq_str(k, "attributes") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_target_key(k: [u8]) -> u8 {
+    match k.len() {
+        6u64 => if bytes_eq_str(k, "NORMAL") { 2u8 } else { 0u8 },
+        7u64 => if bytes_eq_str(k, "TANGENT") { 3u8 } else { 0u8 },
+        8u64 => if bytes_eq_str(k, "POSITION") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_accessor_key(k: [u8]) -> u8 {
+    match k.len() {
+        3u64 => {
+            if bytes_eq_str(k, "min") { 7u8 }
+            else if bytes_eq_str(k, "max") { 8u8 }
+            else { 0u8 }
+        },
+        4u64 => {
+            if bytes_eq_str(k, "type") { 6u8 }
+            else if bytes_eq_str(k, "name") { 10u8 }
+            else { 0u8 }
+        },
+        5u64 => if bytes_eq_str(k, "count") { 5u8 } else { 0u8 },
+        6u64 => if bytes_eq_str(k, "sparse") { 9u8 } else { 0u8 },
+        10u64 => {
+            if bytes_eq_str(k, "bufferView") { 1u8 }
+            else if bytes_eq_str(k, "byteOffset") { 2u8 }
+            else if bytes_eq_str(k, "normalized") { 4u8 }
+            else { 0u8 }
+        },
+        13u64 => if bytes_eq_str(k, "componentType") { 3u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_sparse_key(k: [u8]) -> u8 {
+    match k.len() {
+        5u64 => if bytes_eq_str(k, "count") { 1u8 } else { 0u8 },
+        6u64 => if bytes_eq_str(k, "values") { 3u8 } else { 0u8 },
+        7u64 => if bytes_eq_str(k, "indices") { 2u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_sparse_sub_key(k: [u8]) -> u8 {
+    match k.len() {
+        10u64 => {
+            if bytes_eq_str(k, "bufferView") { 1u8 }
+            else if bytes_eq_str(k, "byteOffset") { 2u8 }
+            else { 0u8 }
+        },
+        13u64 => if bytes_eq_str(k, "componentType") { 3u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_buffer_view_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 6u8 } else { 0u8 },
+        6u64 => {
+            if bytes_eq_str(k, "buffer") { 1u8 }
+            else if bytes_eq_str(k, "target") { 5u8 }
+            else { 0u8 }
+        },
+        10u64 => {
+            if bytes_eq_str(k, "byteOffset") { 2u8 }
+            else if bytes_eq_str(k, "byteLength") { 3u8 }
+            else if bytes_eq_str(k, "byteStride") { 4u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_buffer_key(k: [u8]) -> u8 {
+    match k.len() {
+        3u64 => if bytes_eq_str(k, "uri") { 1u8 } else { 0u8 },
+        4u64 => if bytes_eq_str(k, "name") { 3u8 } else { 0u8 },
+        10u64 => if bytes_eq_str(k, "byteLength") { 2u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_material_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 1u8 } else { 0u8 },
+        9u64 => if bytes_eq_str(k, "alphaMode") { 7u8 } else { 0u8 },
+        11u64 => {
+            if bytes_eq_str(k, "alphaCutoff") { 8u8 }
+            else if bytes_eq_str(k, "doubleSided") { 9u8 }
+            else { 0u8 }
+        },
+        13u64 => if bytes_eq_str(k, "normalTexture") { 3u8 } else { 0u8 },
+        14u64 => if bytes_eq_str(k, "emissiveFactor") { 6u8 } else { 0u8 },
+        15u64 => if bytes_eq_str(k, "emissiveTexture") { 5u8 } else { 0u8 },
+        16u64 => if bytes_eq_str(k, "occlusionTexture") { 4u8 } else { 0u8 },
+        20u64 => if bytes_eq_str(k, "pbrMetallicRoughness") { 2u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_pbr_key(k: [u8]) -> u8 {
+    match k.len() {
+        14u64 => if bytes_eq_str(k, "metallicFactor") { 3u8 } else { 0u8 },
+        15u64 => {
+            if bytes_eq_str(k, "baseColorFactor") { 1u8 }
+            else if bytes_eq_str(k, "roughnessFactor") { 4u8 }
+            else { 0u8 }
+        },
+        16u64 => if bytes_eq_str(k, "baseColorTexture") { 2u8 } else { 0u8 },
+        24u64 => if bytes_eq_str(k, "metallicRoughnessTexture") { 5u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_tex_info_key(k: [u8]) -> u8 {
+    match k.len() {
+        5u64 => {
+            if bytes_eq_str(k, "index") { 1u8 }
+            else if bytes_eq_str(k, "scale") { 3u8 }
+            else { 0u8 }
+        },
+        8u64 => {
+            if bytes_eq_str(k, "texCoord") { 2u8 }
+            else if bytes_eq_str(k, "strength") { 4u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_texture_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 3u8 } else { 0u8 },
+        6u64 => if bytes_eq_str(k, "source") { 2u8 } else { 0u8 },
+        7u64 => if bytes_eq_str(k, "sampler") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_sampler_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 5u8 } else { 0u8 },
+        5u64 => {
+            if bytes_eq_str(k, "wrapS") { 3u8 }
+            else if bytes_eq_str(k, "wrapT") { 4u8 }
+            else { 0u8 }
+        },
+        9u64 => {
+            if bytes_eq_str(k, "magFilter") { 1u8 }
+            else if bytes_eq_str(k, "minFilter") { 2u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_image_key(k: [u8]) -> u8 {
+    match k.len() {
+        3u64 => if bytes_eq_str(k, "uri") { 1u8 } else { 0u8 },
+        4u64 => if bytes_eq_str(k, "name") { 4u8 } else { 0u8 },
+        8u64 => if bytes_eq_str(k, "mimeType") { 2u8 } else { 0u8 },
+        10u64 => if bytes_eq_str(k, "bufferView") { 3u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_camera_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => {
+            if bytes_eq_str(k, "type") { 1u8 }
+            else if bytes_eq_str(k, "name") { 4u8 }
+            else { 0u8 }
+        },
+        11u64 => if bytes_eq_str(k, "perspective") { 2u8 } else { 0u8 },
+        12u64 => if bytes_eq_str(k, "orthographic") { 3u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_persp_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => {
+            if bytes_eq_str(k, "yfov") { 2u8 }
+            else if bytes_eq_str(k, "zfar") { 3u8 }
+            else { 0u8 }
+        },
+        5u64 => if bytes_eq_str(k, "znear") { 4u8 } else { 0u8 },
+        11u64 => if bytes_eq_str(k, "aspectRatio") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_ortho_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => {
+            if bytes_eq_str(k, "xmag") { 1u8 }
+            else if bytes_eq_str(k, "ymag") { 2u8 }
+            else if bytes_eq_str(k, "zfar") { 3u8 }
+            else { 0u8 }
+        },
+        5u64 => if bytes_eq_str(k, "znear") { 4u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_skin_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 4u8 } else { 0u8 },
+        6u64 => if bytes_eq_str(k, "joints") { 3u8 } else { 0u8 },
+        8u64 => if bytes_eq_str(k, "skeleton") { 2u8 } else { 0u8 },
+        19u64 => if bytes_eq_str(k, "inverseBindMatrices") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_anim_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => if bytes_eq_str(k, "name") { 3u8 } else { 0u8 },
+        8u64 => {
+            if bytes_eq_str(k, "channels") { 1u8 }
+            else if bytes_eq_str(k, "samplers") { 2u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_anim_channel_key(k: [u8]) -> u8 {
+    match k.len() {
+        6u64 => if bytes_eq_str(k, "target") { 2u8 } else { 0u8 },
+        7u64 => if bytes_eq_str(k, "sampler") { 1u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_anim_target_key(k: [u8]) -> u8 {
+    match k.len() {
+        4u64 => {
+            if bytes_eq_str(k, "node") { 1u8 }
+            else if bytes_eq_str(k, "path") { 2u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn classify_anim_sampler_key(k: [u8]) -> u8 {
+    match k.len() {
+        5u64 => if bytes_eq_str(k, "input") { 1u8 } else { 0u8 },
+        6u64 => if bytes_eq_str(k, "output") { 3u8 } else { 0u8 },
+        13u64 => if bytes_eq_str(k, "interpolation") { 2u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Section parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_asset(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Asset fails { GltfError } {
+    pull_enter_object(mut p)?
+    let version: Option<str> = .None
+    let min_version: Option<str> = .None
+    let generator: Option<str> = .None
+    let copyright: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_asset_key(k)
+        }
+        match tag {
+            1u8 => version = .Some(pull_str(mut p)?),
+            2u8 => min_version = .Some(pull_str(mut p)?),
+            3u8 => generator = .Some(pull_str(mut p)?),
+            4u8 => copyright = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(ver) = move version else {
+        fail GltfError.MissingRequiredField { section: .Asset, index: 0u32 }
+    }
+    Asset {
+        version: ver,
+        min_version,
+        generator,
+        copyright,
+    }
+}
+
+priv fn parse_scene(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Scene fails { GltfError } {
+    pull_enter_object(mut p)?
+    let nodes: Vec<u32> = []
+    let name: Option<str> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_scene_key(k)
+        }
+        match tag {
+            1u8 => nodes = pull_u32_vec(mut p)?,
+            2u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    Scene { nodes, name }
+}
+
+priv fn parse_node(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, idx: u32) -> Node fails { GltfError } {
+    pull_enter_object(mut p)?
+    let node: Node = Node.empty()
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_node_key(k)
+        }
+        match tag {
+            1u8 => node.camera = .Some(pull_u32(mut p)?),
+            2u8 => node.children = pull_u32_vec(mut p)?,
+            3u8 => node.skin = .Some(pull_u32(mut p)?),
+            4u8 => node.matrix = .Some(pull_f64_arr16(mut p, .Node, idx)?),
+            5u8 => node.mesh = .Some(pull_u32(mut p)?),
+            6u8 => node.rotation = .Some(pull_f64_arr4(mut p, .Node, idx)?),
+            7u8 => node.scale = .Some(pull_f64_arr3(mut p, .Node, idx)?),
+            8u8 => node.translation = .Some(pull_f64_arr3(mut p, .Node, idx)?),
+            9u8 => node.weights = pull_f64_vec(mut p)?,
+            10u8 => node.name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    node
+}
+
+priv fn parse_morph_target(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> MorphTarget fails { GltfError } {
+    pull_enter_object(mut p)?
+    let pos: Option<u32> = .None
+    let norm: Option<u32> = .None
+    let tang: Option<u32> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_target_key(k)
+        }
+        match tag {
+            1u8 => pos = .Some(pull_u32(mut p)?),
+            2u8 => norm = .Some(pull_u32(mut p)?),
+            3u8 => tang = .Some(pull_u32(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    MorphTarget { position: pos, normal: norm, tangent: tang }
+}
+
+priv fn parse_primitive(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mesh_idx: u32,
+    prim_idx: u32,
+) -> Primitive fails { GltfError } {
+    pull_enter_object(mut p)?
+    let attributes: Vec<Attribute> = []
+    let has_attrs: bool = false
+    let indices: Option<u32> = .None
+    let material: Option<u32> = .None
+    let mode: PrimitiveMode = .Triangles
+    let targets: Vec<MorphTarget> = []
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_prim_key(k)
+        }
+        match tag {
+            1u8 => {
+                has_attrs = true
+                pull_enter_object(mut p)?
+                loop {
+                    let sem_opt: Option<Semantic> = {
+                        let .Some(ak) = pull_next_key(mut p, mut scratch)? else { break }
+                        Semantic.parse_bytes(ak)
+                    }
+                    let .Some(sem) = move sem_opt else {
+                        fail GltfError.InvalidAttributeSemantic { mesh: mesh_idx, primitive: prim_idx }
+                    }
+                    let acc_idx: u32 = pull_u32(mut p)?
+                    attributes.push(Attribute { semantic: move sem, accessor: acc_idx })
+                }
+            },
+            2u8 => indices = .Some(pull_u32(mut p)?),
+            3u8 => material = .Some(pull_u32(mut p)?),
+            4u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(m) = PrimitiveMode.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Primitive, index: prim_idx, value: raw }
+                }
+                mode = m
+            },
+            5u8 => {
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    targets.push(parse_morph_target(mut p, mut scratch)?)
+                }
+            },
+            _ => pull_skip(mut p)?,
+        }
+    }
+
+    if !has_attrs {
+        fail GltfError.MissingRequiredField { section: .Primitive, index: prim_idx }
+    }
+    Primitive {
+        attributes,
+        indices,
+        material,
+        mode,
+        targets,
+    }
+}
+
+priv fn parse_mesh(mut p: std.json.Pull, mut scratch: std.bytes.Bytes, mesh_idx: u32) -> Mesh fails { GltfError } {
+    pull_enter_object(mut p)?
+    let primitives: Vec<Primitive> = []
+    let has_prims: bool = false
+    let weights: Vec<f64> = []
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_mesh_key(k)
+        }
+        match tag {
+            1u8 => {
+                has_prims = true
+                pull_enter_array(mut p)?
+                let pi: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    primitives.push(parse_primitive(mut p, mut scratch, mesh_idx, pi)?)
+                    pi += 1u32
+                }
+            },
+            2u8 => weights = pull_f64_vec(mut p)?,
+            3u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    if !has_prims {
+        fail GltfError.MissingRequiredField { section: .Mesh, index: mesh_idx }
+    }
+    Mesh { primitives, weights, name }
+}
+
+priv fn parse_sparse_indices(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    acc_idx: u32,
+) -> SparseIndices fails { GltfError } {
+    pull_enter_object(mut p)?
+    let bv: Option<u32> = .None
+    let byte_offset: u64 = 0u64
+    let comp: Option<ComponentType> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_sparse_sub_key(k)
+        }
+        match tag {
+            1u8 => bv = .Some(pull_u32(mut p)?),
+            2u8 => byte_offset = pull_u64(mut p)?,
+            3u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(ct) = ComponentType.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Sparse, index: acc_idx, value: raw }
+                }
+                if !ct.is_index_type() {
+                    fail GltfError.InvalidEnumValue { section: .Sparse, index: acc_idx, value: raw }
+                }
+                comp = .Some(ct)
+            },
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(buffer_view) = bv else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    let .Some(component_type) = comp else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    SparseIndices { buffer_view, byte_offset, component_type }
+}
+
+priv fn parse_sparse_values(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    acc_idx: u32,
+) -> SparseValues fails { GltfError } {
+    pull_enter_object(mut p)?
+    let bv: Option<u32> = .None
+    let byte_offset: u64 = 0u64
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_sparse_sub_key(k)
+        }
+        match tag {
+            1u8 => bv = .Some(pull_u32(mut p)?),
+            2u8 => byte_offset = pull_u64(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(buffer_view) = bv else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    SparseValues { buffer_view, byte_offset }
+}
+
+priv fn parse_sparse(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    acc_idx: u32,
+) -> AccessorSparse fails { GltfError } {
+    pull_enter_object(mut p)?
+    let count_opt: Option<u64> = .None
+    let indices_opt: Option<SparseIndices> = .None
+    let values_opt: Option<SparseValues> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_sparse_key(k)
+        }
+        match tag {
+            1u8 => count_opt = .Some(pull_u64(mut p)?),
+            2u8 => indices_opt = .Some(parse_sparse_indices(mut p, mut scratch, acc_idx)?),
+            3u8 => values_opt = .Some(parse_sparse_values(mut p, mut scratch, acc_idx)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(count) = count_opt else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    let .Some(indices) = indices_opt else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    let .Some(values) = values_opt else {
+        fail GltfError.MissingRequiredField { section: .Sparse, index: acc_idx }
+    }
+    AccessorSparse { count, indices, values }
+}
+
+priv fn parse_accessor(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Accessor fails { GltfError } {
+    pull_enter_object(mut p)?
+    let buffer_view: Option<u32> = .None
+    let byte_offset: u64 = 0u64
+    let comp_opt: Option<ComponentType> = .None
+    let normalized: bool = false
+    let count_opt: Option<u64> = .None
+    let type_opt: Option<AccessorType> = .None
+    let min: Option<Vec<f64>> = .None
+    let max: Option<Vec<f64>> = .None
+    let sparse: Option<AccessorSparse> = .None
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_accessor_key(k)
+        }
+        match tag {
+            1u8 => buffer_view = .Some(pull_u32(mut p)?),
+            2u8 => byte_offset = pull_u64(mut p)?,
+            3u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(ct) = ComponentType.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Accessor, index: idx, value: raw }
+                }
+                comp_opt = .Some(ct)
+            },
+            4u8 => normalized = pull_bool(mut p)?,
+            5u8 => count_opt = .Some(pull_u64(mut p)?),
+            6u8 => {
+                let parsed: Option<AccessorType> = {
+                    let s: [u8] = pull_str_bytes(mut p, mut scratch)?
+                    AccessorType.from_bytes(s)
+                }
+                let .Some(at) = parsed else {
+                    fail GltfError.InvalidEnumString { section: .Accessor, index: idx }
+                }
+                type_opt = .Some(at)
+            },
+            7u8 => min = .Some(pull_f64_vec(mut p)?),
+            8u8 => max = .Some(pull_f64_vec(mut p)?),
+            9u8 => sparse = .Some(parse_sparse(mut p, mut scratch, idx)?),
+            10u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+
+    let .Some(component_type) = comp_opt else {
+        fail GltfError.MissingRequiredField { section: .Accessor, index: idx }
+    }
+    let .Some(count) = count_opt else {
+        fail GltfError.MissingRequiredField { section: .Accessor, index: idx }
+    }
+    let .Some(accessor_type) = type_opt else {
+        fail GltfError.MissingRequiredField { section: .Accessor, index: idx }
+    }
+
+    Accessor {
+        buffer_view,
+        byte_offset,
+        component_type,
+        normalized,
+        count,
+        accessor_type,
+        min,
+        max,
+        sparse,
+        name,
+    }
+}
+
+priv fn parse_buffer_view(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> BufferView fails { GltfError } {
+    pull_enter_object(mut p)?
+    let buffer_opt: Option<u32> = .None
+    let byte_offset: u64 = 0u64
+    let byte_length_opt: Option<u64> = .None
+    let byte_stride: Option<u64> = .None
+    let target: Option<BufferTarget> = .None
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_buffer_view_key(k)
+        }
+        match tag {
+            1u8 => buffer_opt = .Some(pull_u32(mut p)?),
+            2u8 => byte_offset = pull_u64(mut p)?,
+            3u8 => byte_length_opt = .Some(pull_u64(mut p)?),
+            4u8 => byte_stride = .Some(pull_u64(mut p)?),
+            5u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(bt) = BufferTarget.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .BufferView, index: idx, value: raw }
+                }
+                target = .Some(bt)
+            },
+            6u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+
+    let .Some(buffer) = buffer_opt else {
+        fail GltfError.MissingRequiredField { section: .BufferView, index: idx }
+    }
+    let .Some(byte_length) = byte_length_opt else {
+        fail GltfError.MissingRequiredField { section: .BufferView, index: idx }
+    }
+    BufferView {
+        buffer,
+        byte_offset,
+        byte_length,
+        byte_stride,
+        target,
+        name,
+    }
+}
+
+priv fn parse_buffer(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Buffer fails { GltfError } {
+    pull_enter_object(mut p)?
+    let uri: Option<str> = .None
+    let byte_length_opt: Option<u64> = .None
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_buffer_key(k)
+        }
+        match tag {
+            1u8 => uri = .Some(pull_str(mut p)?),
+            2u8 => byte_length_opt = .Some(pull_u64(mut p)?),
+            3u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(byte_length) = byte_length_opt else {
+        fail GltfError.MissingRequiredField { section: .Buffer, index: idx }
+    }
+    Buffer { uri, byte_length, name }
+}
+
+priv fn parse_texture_info(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mat_idx: u32,
+) -> TextureInfo fails { GltfError } {
+    pull_enter_object(mut p)?
+    let index_opt: Option<u32> = .None
+    let tex_coord: u32 = 0u32
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_tex_info_key(k)
+        }
+        match tag {
+            1u8 => index_opt = .Some(pull_u32(mut p)?),
+            2u8 => tex_coord = pull_u32(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(index) = index_opt else {
+        fail GltfError.MissingRequiredField { section: .Material, index: mat_idx }
+    }
+    TextureInfo { index, tex_coord }
+}
+
+priv fn parse_normal_texture_info(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mat_idx: u32,
+) -> NormalTextureInfo fails { GltfError } {
+    pull_enter_object(mut p)?
+    let index_opt: Option<u32> = .None
+    let tex_coord: u32 = 0u32
+    let scale: f64 = 1.0
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_tex_info_key(k)
+        }
+        match tag {
+            1u8 => index_opt = .Some(pull_u32(mut p)?),
+            2u8 => tex_coord = pull_u32(mut p)?,
+            3u8 => scale = pull_f64(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(index) = index_opt else {
+        fail GltfError.MissingRequiredField { section: .Material, index: mat_idx }
+    }
+    NormalTextureInfo { index, tex_coord, scale }
+}
+
+priv fn parse_occlusion_texture_info(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mat_idx: u32,
+) -> OcclusionTextureInfo fails { GltfError } {
+    pull_enter_object(mut p)?
+    let index_opt: Option<u32> = .None
+    let tex_coord: u32 = 0u32
+    let strength: f64 = 1.0
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_tex_info_key(k)
+        }
+        match tag {
+            1u8 => index_opt = .Some(pull_u32(mut p)?),
+            2u8 => tex_coord = pull_u32(mut p)?,
+            4u8 => strength = pull_f64(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(index) = index_opt else {
+        fail GltfError.MissingRequiredField { section: .Material, index: mat_idx }
+    }
+    OcclusionTextureInfo { index, tex_coord, strength }
+}
+
+priv fn parse_pbr(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    mat_idx: u32,
+) -> PbrMetallicRoughness fails { GltfError } {
+    pull_enter_object(mut p)?
+    let pbr: PbrMetallicRoughness = PbrMetallicRoughness.default_pbr()
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_pbr_key(k)
+        }
+        match tag {
+            1u8 => pbr.base_color_factor = pull_f64_arr4(mut p, .Material, mat_idx)?,
+            2u8 => pbr.base_color_texture = .Some(parse_texture_info(mut p, mut scratch, mat_idx)?),
+            3u8 => pbr.metallic_factor = pull_f64(mut p)?,
+            4u8 => pbr.roughness_factor = pull_f64(mut p)?,
+            5u8 => pbr.metallic_roughness_texture = .Some(parse_texture_info(mut p, mut scratch, mat_idx)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    pbr
+}
+
+priv fn parse_material(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Material fails { GltfError } {
+    pull_enter_object(mut p)?
+    let mat: Material = Material.default_material()
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_material_key(k)
+        }
+        match tag {
+            1u8 => mat.name = .Some(pull_str(mut p)?),
+            2u8 => mat.pbr_metallic_roughness = parse_pbr(mut p, mut scratch, idx)?,
+            3u8 => mat.normal_texture = .Some(parse_normal_texture_info(mut p, mut scratch, idx)?),
+            4u8 => mat.occlusion_texture = .Some(parse_occlusion_texture_info(mut p, mut scratch, idx)?),
+            5u8 => mat.emissive_texture = .Some(parse_texture_info(mut p, mut scratch, idx)?),
+            6u8 => mat.emissive_factor = pull_f64_arr3(mut p, .Material, idx)?,
+            7u8 => {
+                let parsed: Option<AlphaMode> = {
+                    let s: [u8] = pull_str_bytes(mut p, mut scratch)?
+                    AlphaMode.from_bytes(s)
+                }
+                let .Some(am) = parsed else {
+                    fail GltfError.InvalidEnumString { section: .Material, index: idx }
+                }
+                mat.alpha_mode = am
+            },
+            8u8 => mat.alpha_cutoff = pull_f64(mut p)?,
+            9u8 => mat.double_sided = pull_bool(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+    mat
+}
+
+priv fn parse_texture(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Texture fails { GltfError } {
+    pull_enter_object(mut p)?
+    let sampler: Option<u32> = .None
+    let source: Option<u32> = .None
+    let name: Option<str> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_texture_key(k)
+        }
+        match tag {
+            1u8 => sampler = .Some(pull_u32(mut p)?),
+            2u8 => source = .Some(pull_u32(mut p)?),
+            3u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    Texture { sampler, source, name }
+}
+
+priv fn parse_sampler(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Sampler fails { GltfError } {
+    pull_enter_object(mut p)?
+    let smp: Sampler = Sampler.default_sampler()
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_sampler_key(k)
+        }
+        match tag {
+            1u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(f) = MagFilter.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Sampler, index: idx, value: raw }
+                }
+                smp.mag_filter = .Some(f)
+            },
+            2u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(f) = MinFilter.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Sampler, index: idx, value: raw }
+                }
+                smp.min_filter = .Some(f)
+            },
+            3u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(w) = WrapMode.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Sampler, index: idx, value: raw }
+                }
+                smp.wrap_s = w
+            },
+            4u8 => {
+                let raw: u32 = pull_u32(mut p)?
+                let .Some(w) = WrapMode.from_gl(raw) else {
+                    fail GltfError.InvalidEnumValue { section: .Sampler, index: idx, value: raw }
+                }
+                smp.wrap_t = w
+            },
+            5u8 => smp.name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    smp
+}
+
+priv fn parse_image(mut p: std.json.Pull, mut scratch: std.bytes.Bytes) -> Image fails { GltfError } {
+    pull_enter_object(mut p)?
+    let uri: Option<str> = .None
+    let mime_type: Option<str> = .None
+    let buffer_view: Option<u32> = .None
+    let name: Option<str> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_image_key(k)
+        }
+        match tag {
+            1u8 => uri = .Some(pull_str(mut p)?),
+            2u8 => mime_type = .Some(pull_str(mut p)?),
+            3u8 => buffer_view = .Some(pull_u32(mut p)?),
+            4u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    Image { uri, mime_type, buffer_view, name }
+}
+
+priv fn parse_perspective(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> PerspectiveCamera fails { GltfError } {
+    pull_enter_object(mut p)?
+    let aspect_ratio: Option<f64> = .None
+    let yfov_opt: Option<f64> = .None
+    let zfar: Option<f64> = .None
+    let znear_opt: Option<f64> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_persp_key(k)
+        }
+        match tag {
+            1u8 => aspect_ratio = .Some(pull_f64(mut p)?),
+            2u8 => yfov_opt = .Some(pull_f64(mut p)?),
+            3u8 => zfar = .Some(pull_f64(mut p)?),
+            4u8 => znear_opt = .Some(pull_f64(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(yfov) = yfov_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    let .Some(znear) = znear_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    PerspectiveCamera { aspect_ratio, yfov, zfar, znear }
+}
+
+priv fn parse_orthographic(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> OrthographicCamera fails { GltfError } {
+    pull_enter_object(mut p)?
+    let xmag_opt: Option<f64> = .None
+    let ymag_opt: Option<f64> = .None
+    let zfar_opt: Option<f64> = .None
+    let znear_opt: Option<f64> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_ortho_key(k)
+        }
+        match tag {
+            1u8 => xmag_opt = .Some(pull_f64(mut p)?),
+            2u8 => ymag_opt = .Some(pull_f64(mut p)?),
+            3u8 => zfar_opt = .Some(pull_f64(mut p)?),
+            4u8 => znear_opt = .Some(pull_f64(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(xmag) = xmag_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    let .Some(ymag) = ymag_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    let .Some(zfar) = zfar_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    let .Some(znear) = znear_opt else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+    OrthographicCamera { xmag, ymag, zfar, znear }
+}
+
+priv fn parse_camera(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Camera fails { GltfError } {
+    pull_enter_object(mut p)?
+    let cam_type: u8 = 0u8 // 1 = perspective, 2 = orthographic
+    let persp: Option<PerspectiveCamera> = .None
+    let ortho: Option<OrthographicCamera> = .None
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_camera_key(k)
+        }
+        match tag {
+            1u8 => {
+                let ct: u8 = {
+                    let s: [u8] = pull_str_bytes(mut p, mut scratch)?
+                    if bytes_eq_str(s, "perspective") { 1u8 }
+                    else if bytes_eq_str(s, "orthographic") { 2u8 }
+                    else { 0u8 }
+                }
+                if ct == 0u8 {
+                    fail GltfError.InvalidEnumString { section: .Camera, index: idx }
+                }
+                cam_type = ct
+            },
+            2u8 => persp = .Some(parse_perspective(mut p, mut scratch, idx)?),
+            3u8 => ortho = .Some(parse_orthographic(mut p, mut scratch, idx)?),
+            4u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+
+    if cam_type == 1u8 {
+        let .Some(pc) = persp else {
+            fail GltfError.InvalidCamera { camera: idx }
+        }
+        Camera { projection: .Perspective(pc), name }
+    } else if cam_type == 2u8 {
+        let .Some(oc) = ortho else {
+            fail GltfError.InvalidCamera { camera: idx }
+        }
+        Camera { projection: .Orthographic(oc), name }
+    } else {
+        fail GltfError.MissingRequiredField { section: .Camera, index: idx }
+    }
+}
+
+priv fn parse_skin(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Skin fails { GltfError } {
+    pull_enter_object(mut p)?
+    let ibm: Option<u32> = .None
+    let skeleton: Option<u32> = .None
+    let joints: Vec<u32> = []
+    let has_joints: bool = false
+    let name: Option<str> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_skin_key(k)
+        }
+        match tag {
+            1u8 => ibm = .Some(pull_u32(mut p)?),
+            2u8 => skeleton = .Some(pull_u32(mut p)?),
+            3u8 => {
+                has_joints = true
+                joints = pull_u32_vec(mut p)?
+            },
+            4u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    if !has_joints {
+        fail GltfError.MissingRequiredField { section: .Skin, index: idx }
+    }
+    Skin {
+        inverse_bind_matrices: ibm,
+        skeleton,
+        joints,
+        name,
+    }
+}
+
+priv fn parse_anim_target(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    anim_idx: u32,
+) -> AnimationTarget fails { GltfError } {
+    pull_enter_object(mut p)?
+    let node: Option<u32> = .None
+    let path_opt: Option<AnimationPath> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_anim_target_key(k)
+        }
+        match tag {
+            1u8 => node = .Some(pull_u32(mut p)?),
+            2u8 => {
+                let parsed: Option<AnimationPath> = {
+                    let s: [u8] = pull_str_bytes(mut p, mut scratch)?
+                    AnimationPath.from_bytes(s)
+                }
+                let .Some(ap) = parsed else {
+                    fail GltfError.InvalidEnumString { section: .Channel, index: anim_idx }
+                }
+                path_opt = .Some(ap)
+            },
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(path) = path_opt else {
+        fail GltfError.MissingRequiredField { section: .Channel, index: anim_idx }
+    }
+    AnimationTarget { node, path }
+}
+
+priv fn parse_anim_channel(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    anim_idx: u32,
+) -> AnimationChannel fails { GltfError } {
+    pull_enter_object(mut p)?
+    let sampler_opt: Option<u32> = .None
+    let target_opt: Option<AnimationTarget> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_anim_channel_key(k)
+        }
+        match tag {
+            1u8 => sampler_opt = .Some(pull_u32(mut p)?),
+            2u8 => target_opt = .Some(parse_anim_target(mut p, mut scratch, anim_idx)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(sampler) = sampler_opt else {
+        fail GltfError.MissingRequiredField { section: .Channel, index: anim_idx }
+    }
+    let .Some(target) = target_opt else {
+        fail GltfError.MissingRequiredField { section: .Channel, index: anim_idx }
+    }
+    AnimationChannel { sampler, target }
+}
+
+priv fn parse_anim_sampler(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    anim_idx: u32,
+) -> AnimationSampler fails { GltfError } {
+    pull_enter_object(mut p)?
+    let input_opt: Option<u32> = .None
+    let interpolation: Interpolation = .Linear
+    let output_opt: Option<u32> = .None
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_anim_sampler_key(k)
+        }
+        match tag {
+            1u8 => input_opt = .Some(pull_u32(mut p)?),
+            2u8 => {
+                let parsed: Option<Interpolation> = {
+                    let s: [u8] = pull_str_bytes(mut p, mut scratch)?
+                    Interpolation.from_bytes(s)
+                }
+                let .Some(interp) = parsed else {
+                    fail GltfError.InvalidEnumString { section: .AnimSampler, index: anim_idx }
+                }
+                interpolation = interp
+            },
+            3u8 => output_opt = .Some(pull_u32(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    let .Some(input) = input_opt else {
+        fail GltfError.MissingRequiredField { section: .AnimSampler, index: anim_idx }
+    }
+    let .Some(output) = output_opt else {
+        fail GltfError.MissingRequiredField { section: .AnimSampler, index: anim_idx }
+    }
+    AnimationSampler { input, interpolation, output }
+}
+
+priv fn parse_animation(
+    mut p: std.json.Pull,
+    mut scratch: std.bytes.Bytes,
+    idx: u32,
+) -> Animation fails { GltfError } {
+    pull_enter_object(mut p)?
+    let channels: Vec<AnimationChannel> = []
+    let has_channels: bool = false
+    let samplers: Vec<AnimationSampler> = []
+    let has_samplers: bool = false
+    let name: Option<str> = .None
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_anim_key(k)
+        }
+        match tag {
+            1u8 => {
+                has_channels = true
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    channels.push(parse_anim_channel(mut p, mut scratch, idx)?)
+                }
+            },
+            2u8 => {
+                has_samplers = true
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    samplers.push(parse_anim_sampler(mut p, mut scratch, idx)?)
+                }
+            },
+            3u8 => name = .Some(pull_str(mut p)?),
+            _ => pull_skip(mut p)?,
+        }
+    }
+    if !has_channels || !has_samplers {
+        fail GltfError.MissingRequiredField { section: .Animation, index: idx }
+    }
+    Animation { channels, samplers, name }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Parses a glTF 2.0 JSON byte slice directly using `std.json.Pull` (zero intermediate AST).
+/// Accepts trailing RFC 8259 whitespace (including GLB `0x20` chunk padding) and rejects
+/// trailing non-whitespace tokens.
+pub fn parse_gltf_json(bytes: [u8]) -> GltfDocument fails { GltfError } {
+    let p: std.json.Pull = std.json.Pull.new(bytes)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    pull_enter_object(mut p)?
+
+    let asset_opt: Option<Asset> = .None
+    let scene: Option<u32> = .None
+    let scenes: Vec<Scene> = []
+    let nodes: Vec<Node> = []
+    let meshes: Vec<Mesh> = []
+    let accessors: Vec<Accessor> = []
+    let buffer_views: Vec<BufferView> = []
+    let buffers: Vec<Buffer> = []
+    let materials: Vec<Material> = []
+    let textures: Vec<Texture> = []
+    let samplers: Vec<Sampler> = []
+    let images: Vec<Image> = []
+    let cameras: Vec<Camera> = []
+    let skins: Vec<Skin> = []
+    let animations: Vec<Animation> = []
+    let extensions_used: Vec<str> = []
+    let extensions_required: Vec<str> = []
+
+    loop {
+        let tag: u8 = {
+            let .Some(k) = pull_next_key(mut p, mut scratch)? else { break }
+            classify_root_key(k)
+        }
+        match tag {
+            1u8 => asset_opt = .Some(parse_asset(mut p, mut scratch)?),
+            2u8 => scene = .Some(pull_u32(mut p)?),
+            3u8 => {
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    scenes.push(parse_scene(mut p, mut scratch)?)
+                }
+            },
+            4u8 => {
+                pull_enter_array(mut p)?
+                let ni: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    nodes.push(parse_node(mut p, mut scratch, ni)?)
+                    ni += 1u32
+                }
+            },
+            5u8 => {
+                pull_enter_array(mut p)?
+                let mi: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    meshes.push(parse_mesh(mut p, mut scratch, mi)?)
+                    mi += 1u32
+                }
+            },
+            6u8 => {
+                pull_enter_array(mut p)?
+                let ai: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    accessors.push(parse_accessor(mut p, mut scratch, ai)?)
+                    ai += 1u32
+                }
+            },
+            7u8 => {
+                pull_enter_array(mut p)?
+                let bvi: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    buffer_views.push(parse_buffer_view(mut p, mut scratch, bvi)?)
+                    bvi += 1u32
+                }
+            },
+            8u8 => {
+                pull_enter_array(mut p)?
+                let bi: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    buffers.push(parse_buffer(mut p, mut scratch, bi)?)
+                    bi += 1u32
+                }
+            },
+            9u8 => {
+                pull_enter_array(mut p)?
+                let mati: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    materials.push(parse_material(mut p, mut scratch, mati)?)
+                    mati += 1u32
+                }
+            },
+            10u8 => {
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    textures.push(parse_texture(mut p, mut scratch)?)
+                }
+            },
+            11u8 => {
+                pull_enter_array(mut p)?
+                let si: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    samplers.push(parse_sampler(mut p, mut scratch, si)?)
+                    si += 1u32
+                }
+            },
+            12u8 => {
+                pull_enter_array(mut p)?
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    images.push(parse_image(mut p, mut scratch)?)
+                }
+            },
+            13u8 => {
+                pull_enter_array(mut p)?
+                let ci: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    cameras.push(parse_camera(mut p, mut scratch, ci)?)
+                    ci += 1u32
+                }
+            },
+            14u8 => {
+                pull_enter_array(mut p)?
+                let ski: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    skins.push(parse_skin(mut p, mut scratch, ski)?)
+                    ski += 1u32
+                }
+            },
+            15u8 => {
+                pull_enter_array(mut p)?
+                let ani: u32 = 0u32
+                loop {
+                    let .Some(_) = pull_next_elem(mut p)? else { break }
+                    animations.push(parse_animation(mut p, mut scratch, ani)?)
+                    ani += 1u32
+                }
+            },
+            16u8 => extensions_used = pull_str_vec(mut p)?,
+            17u8 => extensions_required = pull_str_vec(mut p)?,
+            _ => pull_skip(mut p)?,
+        }
+    }
+
+    if !p.at_end() {
+        fail GltfError.JsonSyntax { offset: p.offset() }
+    }
+
+    let .Some(asset) = move asset_opt else {
+        fail GltfError.MissingRequiredField { section: .Root, index: 0u32 }
+    }
+
+    GltfDocument {
+        asset,
+        scene,
+        scenes,
+        nodes,
+        meshes,
+        accessors,
+        buffer_views,
+        buffers,
+        materials,
+        textures,
+        samplers,
+        images,
+        cameras,
+        skins,
+        animations,
+        extensions_used,
+        extensions_required,
+    }
+}
+
+/// Parses a glTF 2.0 JSON string into a `GltfDocument`.
+pub fn parse_gltf_str(text: str) -> GltfDocument fails { GltfError } {
+    parse_gltf_json(text)?
+}
+
+/// Parses a GLB 2.0 container into a `GltfDocument` plus a zero-copy borrow of its optional BIN chunk.
+pub fn parse_glb_document(bytes: [u8]) -> LoadedGlb from { bytes } fails { GltfError } {
+    let view: GlbView = parse_glb(bytes)?
+    let doc: GltfDocument = parse_gltf_json(view.json)?
+    LoadedGlb {
+        header: view.header,
+        document: doc,
+        bin: view.bin,
+    }
+}
+
+/// Auto-detects GLB vs raw glTF 2.0 JSON and parses the document (without structural validation).
+pub fn parse_gltf(bytes: [u8]) -> GltfDocument fails { GltfError } {
+    if is_glb(bytes) {
+        let view: GlbView = parse_glb(bytes)?
+        parse_gltf_json(view.json)?
+    } else {
+        parse_gltf_json(bytes)?
+    }
+}
+
+/// Auto-detects GLB vs raw glTF 2.0 JSON, parses the document, and runs full structural validation.
+pub fn parse_gltf_validated(bytes: [u8]) -> GltfDocument fails { GltfError } {
+    if is_glb(bytes) {
+        let loaded: LoadedGlb = parse_glb_document(bytes)?
+        validate_with_bin(loaded.document, loaded.bin)?
+        loaded.document
+    } else {
+        let doc: GltfDocument = parse_gltf_json(bytes)?
+        validate(doc)?
+        doc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2397 `data:<mediatype>;base64,<payload>` decoder via `std.enc`
+// ---------------------------------------------------------------------------
+
+/// Decodes an embedded base64 `data:` URI (e.g., `data:application/octet-stream;base64,...`
+/// or `data:application/gltf-buffer;base64,...`) using `std.enc.base64_decode_vec`.
+pub fn decode_data_uri(uri: str) -> Vec<u8> fails { GltfError } {
+    let raw: [u8] = uri
+    if !bytes_starts_with_str(raw, "data:") {
+        fail GltfError.InvalidDataUri { offset: 0u64 }
+    }
+    let n: u64 = raw.len()
+    let comma: u64 = n
+    let i: u64 = 5u64
+    while i < n {
+        if raw[i] == ',' {
+            comma = i
+            break
+        }
+        i += 1u64
+    }
+    if comma >= n || comma < 12u64 {
+        fail GltfError.InvalidDataUri { offset: comma }
+    }
+    // Metadata before ',' must end with ";base64"
+    let tag_start: u64 = comma - 7u64
+    if !bytes_eq_str(raw[tag_start..comma], ";base64") {
+        fail GltfError.InvalidDataUri { offset: tag_start }
+    }
+    let payload: [u8] = raw[comma + 1u64..n]
+    try { std.enc.base64_decode_vec(payload, .Standard)? } catch {
+        std.Malformed { at } => fail GltfError.InvalidBase64 { offset: comma + 1u64 + at },
+    }
+}
+
+/// If `buf.uri` is a `data:` URI, decodes and returns its bytes (verifying `len >= buf.byte_length`).
+/// Returns `.None` if `buf.uri` is absent or refers to an external relative path.
+pub fn Buffer.decode_data_uri(buf: Buffer) -> Option<Vec<u8>> fails { GltfError } {
+    let .Some(u) = buf.uri else { return .None }
+    if !u.starts_with("data:") {
+        return .None
+    }
+    let decoded: Vec<u8> = decode_data_uri(u)?
+    if decoded.len() < buf.byte_length {
+        fail GltfError.BufferTooShort {
+            buffer: 0u32,
+            expected: buf.byte_length,
+            actual: decoded.len(),
+        }
+    }
+    .Some(decoded)
+}

@@ -1,0 +1,13 @@
+/// Pure Blood implementation of Khronos glTF 2.0 & Binary glTF (GLB):
+/// zero-copy GLB container parser/encoder, streaming JSON pull parser (`std.json.Pull`),
+/// structural validator (indices, buffer/accessor bounds, alignment, node cycle detection),
+/// typed binary accessor geometry reader (stride, sparse overrides, `data:` base64 URIs),
+/// and round-trip JSON/GLB writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "gltf_glb"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

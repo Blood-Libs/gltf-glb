@@ -1,0 +1,894 @@
+/// Khronos glTF 2.0 structural validator.
+///
+/// Verifies asset version, required extensions, all cross-section index references,
+/// acyclic single-parent node hierarchy, matrix vs TRS mutual exclusion, bufferView
+/// bounds and stride constraints, accessor alignment/stride/bounds/sparse rules,
+/// primitive `POSITION` bounds, and camera/image/texture/material/skin/animation invariants.
+namespace gltf_glb
+
+@inline
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { GltfError } {
+    try { a.checked_add(b)? } catch {
+        std.Overflow {} => fail GltfError.IntegerOverflow,
+    }
+}
+
+@inline
+priv fn checked_mul_u64(a: u64, b: u64) -> u64 fails { GltfError } {
+    try { a.checked_mul(b)? } catch {
+        std.Overflow {} => fail GltfError.IntegerOverflow,
+    }
+}
+
+/// Parses a `"MAJOR.MINOR"` glTF version string into `(major, minor)`.
+priv fn parse_version_pair(s: str) -> Option<(u32, u32)> {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let dot: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '.' {
+            dot = i
+            break
+        }
+        i += 1u64
+    }
+    if dot == 0u64 || dot + 1u64 >= n {
+        return .None
+    }
+    let .Some(maj) = parse_decimal_u32_strict(raw[0u64..dot]) else { return .None }
+    let .Some(min) = parse_decimal_u32_strict(raw[dot + 1u64..n]) else { return .None }
+    .Some((maj, min))
+}
+
+/// Validates a `GltfDocument` without external binary buffer length verification.
+pub fn validate(doc: GltfDocument) fails { GltfError } {
+    validate_with_bin(doc, .None)?
+}
+
+/// Validates a `GltfDocument` and, when `bin` is `.Some(b)` and `buffers[0]` has no URI,
+/// verifies that the GLB BIN chunk provides at least `buffers[0].byte_length` bytes.
+pub fn validate_with_bin(doc: GltfDocument, bin: Option<[u8]>) fails { GltfError } {
+    // 1. Asset version & minVersion
+    let .Some((maj, _min)) = parse_version_pair(doc.asset.version) else {
+        fail GltfError.UnsupportedVersion
+    }
+    if maj != 2u32 {
+        fail GltfError.UnsupportedVersion
+    }
+    if doc.asset.min_version is .Some(mv) {
+        let .Some((mmaj, mmin)) = parse_version_pair(mv) else {
+            fail GltfError.UnsupportedVersion
+        }
+        if mmaj != 2u32 || mmin > 0u32 {
+            fail GltfError.UnsupportedVersion
+        }
+    }
+
+    // 2. extensionsRequired (core glTF 2.0 loader does not enable external required extensions)
+    if !doc.extensions_required.is_empty() {
+        fail GltfError.UnsupportedRequiredExtension { index: 0u32 }
+    }
+
+    let n_scenes: u64 = doc.scenes.len()
+    let n_nodes: u64 = doc.nodes.len()
+    let n_meshes: u64 = doc.meshes.len()
+    let n_accessors: u64 = doc.accessors.len()
+    let n_bvs: u64 = doc.buffer_views.len()
+    let n_buffers: u64 = doc.buffers.len()
+    let n_materials: u64 = doc.materials.len()
+    let n_textures: u64 = doc.textures.len()
+    let n_samplers: u64 = doc.samplers.len()
+    let n_images: u64 = doc.images.len()
+    let n_cameras: u64 = doc.cameras.len()
+    let n_skins: u64 = doc.skins.len()
+
+    // 3. Default scene index
+    if doc.scene is .Some(si) {
+        if si.to_u64() >= n_scenes {
+            fail GltfError.IndexOutOfBounds {
+                section: .Root,
+                index: 0u32,
+                target: .Scene,
+                ref_index: si,
+            }
+        }
+    }
+
+    // 4. Scenes
+    let sc_i: u64 = 0u64
+    while sc_i < n_scenes {
+        let sc: view Scene = doc.scenes[sc_i]
+        let ni: u64 = 0u64
+        while ni < sc.nodes.len() {
+            let nref: u32 = sc.nodes[ni]
+            if nref.to_u64() >= n_nodes {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Scene,
+                    index: sc_i.to_u32(),
+                    target: .Node,
+                    ref_index: nref,
+                }
+            }
+            ni += 1u64
+        }
+        sc_i += 1u64
+    }
+
+    // 5. Buffers & optional GLB BIN chunk length
+    let bi: u64 = 0u64
+    while bi < n_buffers {
+        let buf: view Buffer = doc.buffers[bi]
+        if buf.byte_length == 0u64 {
+            fail GltfError.BufferTooShort { buffer: bi.to_u32(), expected: 1u64, actual: 0u64 }
+        }
+        if bi == 0u64 && buf.uri.is_none() {
+            if bin is .Some(b) {
+                if b.len() < buf.byte_length {
+                    fail GltfError.BufferTooShort {
+                        buffer: 0u32,
+                        expected: buf.byte_length,
+                        actual: b.len(),
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    // 6. BufferViews
+    let bvi: u64 = 0u64
+    while bvi < n_bvs {
+        let bv: view BufferView = doc.buffer_views[bvi]
+        let bv_u32: u32 = bvi.to_u32()
+        if bv.buffer.to_u64() >= n_buffers {
+            fail GltfError.IndexOutOfBounds {
+                section: .BufferView,
+                index: bv_u32,
+                target: .Buffer,
+                ref_index: bv.buffer,
+            }
+        }
+        let parent_len: u64 = doc.buffers[bv.buffer.to_u64()].byte_length
+        let end: u64 = checked_add_u64(bv.byte_offset, bv.byte_length)?
+        if bv.byte_length == 0u64 || end > parent_len {
+            fail GltfError.BufferViewOutOfBounds {
+                buffer_view: bv_u32,
+                end,
+                buffer_len: parent_len,
+            }
+        }
+        if bv.byte_stride is .Some(st) {
+            if st < MIN_BYTE_STRIDE || st > MAX_BYTE_STRIDE || (st & 3u64) != 0u64 {
+                fail GltfError.InvalidByteStride { buffer_view: bv_u32, stride: st }
+            }
+        }
+        bvi += 1u64
+    }
+
+    // 7. Accessors (bounds, alignment, byteStride, sparse)
+    let ai: u64 = 0u64
+    while ai < n_accessors {
+        let acc: view Accessor = doc.accessors[ai]
+        let acc_u32: u32 = ai.to_u32()
+        let comp_size: u64 = acc.component_type.byte_size()
+        let elem_size: u64 = acc.accessor_type.element_byte_size(acc.component_type)
+        let n_comp: u64 = acc.accessor_type.num_components()
+
+        if acc.min is .Some(mv) {
+            if mv.len() != n_comp {
+                fail GltfError.InvalidArrayLength {
+                    section: .Accessor,
+                    index: acc_u32,
+                    expected: n_comp.to_u32(),
+                    got: mv.len().to_u32(),
+                }
+            }
+        }
+        if acc.max is .Some(mv) {
+            if mv.len() != n_comp {
+                fail GltfError.InvalidArrayLength {
+                    section: .Accessor,
+                    index: acc_u32,
+                    expected: n_comp.to_u32(),
+                    got: mv.len().to_u32(),
+                }
+            }
+        }
+
+        if acc.buffer_view is .Some(bv_idx) {
+            if bv_idx.to_u64() >= n_bvs {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Accessor,
+                    index: acc_u32,
+                    target: .BufferView,
+                    ref_index: bv_idx,
+                }
+            }
+            let bv: view BufferView = doc.buffer_views[bv_idx.to_u64()]
+            // Alignment of accessor.byteOffset and (bufferView.byteOffset + accessor.byteOffset)
+            if (acc.byte_offset % comp_size) != 0u64 {
+                fail GltfError.AccessorAlignment {
+                    accessor: acc_u32,
+                    offset: acc.byte_offset,
+                    align: comp_size,
+                }
+            }
+            let abs_off: u64 = checked_add_u64(bv.byte_offset, acc.byte_offset)?
+            if (abs_off % comp_size) != 0u64 {
+                fail GltfError.AccessorAlignment {
+                    accessor: acc_u32,
+                    offset: abs_off,
+                    align: comp_size,
+                }
+            }
+
+            let stride: u64 = match bv.byte_stride {
+                .Some(st) => {
+                    if st < elem_size {
+                        fail GltfError.AccessorStrideTooSmall {
+                            accessor: acc_u32,
+                            stride: st,
+                            elem_size,
+                        }
+                    }
+                    if (st % comp_size) != 0u64 {
+                        fail GltfError.AccessorAlignment {
+                            accessor: acc_u32,
+                            offset: st,
+                            align: comp_size,
+                        }
+                    }
+                    st
+                },
+                .None => elem_size,
+            }
+
+            if acc.count == 0u64 {
+                if acc.byte_offset > bv.byte_length {
+                    fail GltfError.AccessorOutOfBounds {
+                        accessor: acc_u32,
+                        needed: acc.byte_offset,
+                        view_len: bv.byte_length,
+                    }
+                }
+            } else {
+                let span_steps: u64 = checked_mul_u64(stride, acc.count - 1u64)?
+                let span_bytes: u64 = checked_add_u64(span_steps, elem_size)?
+                let needed: u64 = checked_add_u64(acc.byte_offset, span_bytes)?
+                if needed > bv.byte_length {
+                    fail GltfError.AccessorOutOfBounds {
+                        accessor: acc_u32,
+                        needed,
+                        view_len: bv.byte_length,
+                    }
+                }
+            }
+        } else if acc.byte_offset != 0u64 {
+            // Per spec 3.6.2.3: byteOffset MUST NOT be defined when bufferView is undefined
+            fail GltfError.AccessorSparseInvalid { accessor: acc_u32 }
+        }
+
+        // Sparse accessor validation
+        if acc.sparse is .Some(sp) {
+            if sp.count == 0u64 || sp.count > acc.count {
+                fail GltfError.AccessorSparseInvalid { accessor: acc_u32 }
+            }
+            if !sp.indices.component_type.is_index_type() {
+                fail GltfError.AccessorSparseInvalid { accessor: acc_u32 }
+            }
+            if sp.indices.buffer_view.to_u64() >= n_bvs {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Sparse,
+                    index: acc_u32,
+                    target: .BufferView,
+                    ref_index: sp.indices.buffer_view,
+                }
+            }
+            if sp.values.buffer_view.to_u64() >= n_bvs {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Sparse,
+                    index: acc_u32,
+                    target: .BufferView,
+                    ref_index: sp.values.buffer_view,
+                }
+            }
+            let ibv: view BufferView = doc.buffer_views[sp.indices.buffer_view.to_u64()]
+            if ibv.target.is_some() || ibv.byte_stride.is_some() {
+                fail GltfError.AccessorSparseInvalid { accessor: acc_u32 }
+            }
+            let idx_size: u64 = sp.indices.component_type.byte_size()
+            let ibv_abs: u64 = checked_add_u64(ibv.byte_offset, sp.indices.byte_offset)?
+            if (sp.indices.byte_offset % idx_size) != 0u64 || (ibv_abs % idx_size) != 0u64 {
+                fail GltfError.AccessorAlignment {
+                    accessor: acc_u32,
+                    offset: ibv_abs,
+                    align: idx_size,
+                }
+            }
+            let idx_bytes: u64 = checked_mul_u64(sp.count, idx_size)?
+            let idx_end: u64 = checked_add_u64(sp.indices.byte_offset, idx_bytes)?
+            if idx_end > ibv.byte_length {
+                fail GltfError.AccessorOutOfBounds {
+                    accessor: acc_u32,
+                    needed: idx_end,
+                    view_len: ibv.byte_length,
+                }
+            }
+
+            let vbv: view BufferView = doc.buffer_views[sp.values.buffer_view.to_u64()]
+            if vbv.target.is_some() || vbv.byte_stride.is_some() {
+                fail GltfError.AccessorSparseInvalid { accessor: acc_u32 }
+            }
+            let vbv_abs: u64 = checked_add_u64(vbv.byte_offset, sp.values.byte_offset)?
+            if (sp.values.byte_offset % comp_size) != 0u64 || (vbv_abs % comp_size) != 0u64 {
+                fail GltfError.AccessorAlignment {
+                    accessor: acc_u32,
+                    offset: vbv_abs,
+                    align: comp_size,
+                }
+            }
+            let val_bytes: u64 = checked_mul_u64(sp.count, elem_size)?
+            let val_end: u64 = checked_add_u64(sp.values.byte_offset, val_bytes)?
+            if val_end > vbv.byte_length {
+                fail GltfError.AccessorOutOfBounds {
+                    accessor: acc_u32,
+                    needed: val_end,
+                    view_len: vbv.byte_length,
+                }
+            }
+        }
+
+        ai += 1u64
+    }
+
+    // 8. Meshes & Primitives
+    let mi: u64 = 0u64
+    while mi < n_meshes {
+        let mesh: view Mesh = doc.meshes[mi]
+        let m_u32: u32 = mi.to_u32()
+        let pi: u64 = 0u64
+        while pi < mesh.primitives.len() {
+            let prim: view Primitive = mesh.primitives[pi]
+            let p_u32: u32 = pi.to_u32()
+
+            let pos_acc: Option<u32> = .None
+            let k: u64 = 0u64
+            while k < prim.attributes.len() {
+                let aidx: u32 = prim.attributes[k].accessor
+                if aidx.to_u64() >= n_accessors {
+                    fail GltfError.IndexOutOfBounds {
+                        section: .Primitive,
+                        index: p_u32,
+                        target: .Accessor,
+                        ref_index: aidx,
+                    }
+                }
+                if prim.attributes[k].semantic is .Position {
+                    pos_acc = .Some(aidx)
+                }
+                k += 1u64
+            }
+
+            // Spec 3.7.2.1 & gltf-rs: POSITION attribute required with valid 3-component min/max
+            let .Some(pa_idx) = pos_acc else {
+                fail GltfError.AccessorMissingBounds {
+                    mesh: m_u32,
+                    primitive: p_u32,
+                    accessor: 0u32,
+                }
+            }
+            let pa: view Accessor = doc.accessors[pa_idx.to_u64()]
+            let min_ok: bool = match pa.min {
+                .Some(v) => v.len() == 3u64,
+                .None => false,
+            }
+            let max_ok: bool = match pa.max {
+                .Some(v) => v.len() == 3u64,
+                .None => false,
+            }
+            if !min_ok || !max_ok {
+                fail GltfError.AccessorMissingBounds {
+                    mesh: m_u32,
+                    primitive: p_u32,
+                    accessor: pa_idx,
+                }
+            }
+
+            if prim.indices is .Some(idx_acc) {
+                if idx_acc.to_u64() >= n_accessors {
+                    fail GltfError.IndexOutOfBounds {
+                        section: .Primitive,
+                        index: p_u32,
+                        target: .Accessor,
+                        ref_index: idx_acc,
+                    }
+                }
+                let ia: view Accessor = doc.accessors[idx_acc.to_u64()]
+                if !(ia.accessor_type is .Scalar) || !ia.component_type.is_index_type() {
+                    fail GltfError.IncompatibleAccessorType { accessor: idx_acc }
+                }
+            }
+
+            if prim.material is .Some(mat_idx) {
+                if mat_idx.to_u64() >= n_materials {
+                    fail GltfError.IndexOutOfBounds {
+                        section: .Primitive,
+                        index: p_u32,
+                        target: .Material,
+                        ref_index: mat_idx,
+                    }
+                }
+            }
+
+            let ti: u64 = 0u64
+            while ti < prim.targets.len() {
+                let mt: MorphTarget = prim.targets[ti]
+                if mt.position is .Some(t_acc) {
+                    if t_acc.to_u64() >= n_accessors {
+                        fail GltfError.IndexOutOfBounds {
+                            section: .Primitive,
+                            index: p_u32,
+                            target: .Accessor,
+                            ref_index: t_acc,
+                        }
+                    }
+                }
+                if mt.normal is .Some(t_acc) {
+                    if t_acc.to_u64() >= n_accessors {
+                        fail GltfError.IndexOutOfBounds {
+                            section: .Primitive,
+                            index: p_u32,
+                            target: .Accessor,
+                            ref_index: t_acc,
+                        }
+                    }
+                }
+                if mt.tangent is .Some(t_acc) {
+                    if t_acc.to_u64() >= n_accessors {
+                        fail GltfError.IndexOutOfBounds {
+                            section: .Primitive,
+                            index: p_u32,
+                            target: .Accessor,
+                            ref_index: t_acc,
+                        }
+                    }
+                }
+                ti += 1u64
+            }
+
+            pi += 1u64
+        }
+        mi += 1u64
+    }
+
+    // 9. Materials
+    let mati: u64 = 0u64
+    while mati < n_materials {
+        let mat: view Material = doc.materials[mati]
+        let m_u32: u32 = mati.to_u32()
+        if mat.alpha_cutoff < 0.0 {
+            fail GltfError.InvalidMaterial { material: m_u32 }
+        }
+        if mat.pbr_metallic_roughness.base_color_texture is .Some(ti) {
+            if ti.index.to_u64() >= n_textures {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Material,
+                    index: m_u32,
+                    target: .Texture,
+                    ref_index: ti.index,
+                }
+            }
+        }
+        if mat.pbr_metallic_roughness.metallic_roughness_texture is .Some(ti) {
+            if ti.index.to_u64() >= n_textures {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Material,
+                    index: m_u32,
+                    target: .Texture,
+                    ref_index: ti.index,
+                }
+            }
+        }
+        if mat.normal_texture is .Some(nt) {
+            if nt.index.to_u64() >= n_textures {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Material,
+                    index: m_u32,
+                    target: .Texture,
+                    ref_index: nt.index,
+                }
+            }
+        }
+        if mat.occlusion_texture is .Some(ot) {
+            if ot.index.to_u64() >= n_textures {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Material,
+                    index: m_u32,
+                    target: .Texture,
+                    ref_index: ot.index,
+                }
+            }
+        }
+        if mat.emissive_texture is .Some(et) {
+            if et.index.to_u64() >= n_textures {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Material,
+                    index: m_u32,
+                    target: .Texture,
+                    ref_index: et.index,
+                }
+            }
+        }
+        mati += 1u64
+    }
+
+    // 10. Textures
+    let txi: u64 = 0u64
+    while txi < n_textures {
+        let tx: view Texture = doc.textures[txi]
+        let t_u32: u32 = txi.to_u32()
+        if tx.sampler is .Some(si) {
+            if si.to_u64() >= n_samplers {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Texture,
+                    index: t_u32,
+                    target: .Sampler,
+                    ref_index: si,
+                }
+            }
+        }
+        match tx.source {
+            .Some(ii) => {
+                if ii.to_u64() >= n_images {
+                    fail GltfError.IndexOutOfBounds {
+                        section: .Texture,
+                        index: t_u32,
+                        target: .Image,
+                        ref_index: ii,
+                    }
+                }
+            },
+            .None => fail GltfError.InvalidTexture { texture: t_u32 },
+        }
+        txi += 1u64
+    }
+
+    // 11. Images
+    let imi: u64 = 0u64
+    while imi < n_images {
+        let img: view Image = doc.images[imi]
+        let i_u32: u32 = imi.to_u32()
+        let has_bv: bool = img.buffer_view.is_some()
+        let has_uri: bool = img.uri.is_some()
+        if has_bv == has_uri {
+            fail GltfError.InvalidImage { image: i_u32 }
+        }
+        if img.buffer_view is .Some(bv_idx) {
+            if bv_idx.to_u64() >= n_bvs {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Image,
+                    index: i_u32,
+                    target: .BufferView,
+                    ref_index: bv_idx,
+                }
+            }
+            if img.mime_type.is_none() {
+                fail GltfError.InvalidImage { image: i_u32 }
+            }
+        }
+        imi += 1u64
+    }
+
+    // 12. Cameras
+    let ci: u64 = 0u64
+    while ci < n_cameras {
+        let cam: view Camera = doc.cameras[ci]
+        let c_u32: u32 = ci.to_u32()
+        match cam.projection {
+            .Perspective(pc) => {
+                if pc.yfov <= 0.0 || pc.znear <= 0.0 {
+                    fail GltfError.InvalidCamera { camera: c_u32 }
+                }
+                if pc.zfar is .Some(zf) {
+                    if zf <= pc.znear {
+                        fail GltfError.InvalidCamera { camera: c_u32 }
+                    }
+                }
+                if pc.aspect_ratio is .Some(ar) {
+                    if ar <= 0.0 {
+                        fail GltfError.InvalidCamera { camera: c_u32 }
+                    }
+                }
+            },
+            .Orthographic(oc) => {
+                if oc.xmag == 0.0 || oc.ymag == 0.0 || oc.znear < 0.0 || oc.zfar <= oc.znear {
+                    fail GltfError.InvalidCamera { camera: c_u32 }
+                }
+            },
+        }
+        ci += 1u64
+    }
+
+    // 13. Nodes (indices, matrix vs TRS mutual exclusion, cycle detection & single-parent check)
+    let ni: u64 = 0u64
+    while ni < n_nodes {
+        let node: view Node = doc.nodes[ni]
+        let n_u32: u32 = ni.to_u32()
+
+        if node.matrix.is_some() && node.has_trs() {
+            fail GltfError.NodeMatrixAndTrs { node: n_u32 }
+        }
+        if node.camera is .Some(cam_idx) {
+            if cam_idx.to_u64() >= n_cameras {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Node,
+                    index: n_u32,
+                    target: .Camera,
+                    ref_index: cam_idx,
+                }
+            }
+        }
+        if node.mesh is .Some(mesh_idx) {
+            if mesh_idx.to_u64() >= n_meshes {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Node,
+                    index: n_u32,
+                    target: .Mesh,
+                    ref_index: mesh_idx,
+                }
+            }
+        }
+        if node.skin is .Some(skin_idx) {
+            if skin_idx.to_u64() >= n_skins {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Node,
+                    index: n_u32,
+                    target: .Skin,
+                    ref_index: skin_idx,
+                }
+            }
+        }
+        let chi: u64 = 0u64
+        while chi < node.children.len() {
+            let child: u32 = node.children[chi]
+            if child.to_u64() >= n_nodes {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Node,
+                    index: n_u32,
+                    target: .Node,
+                    ref_index: child,
+                }
+            }
+            if child == n_u32 {
+                fail GltfError.NodeCycle { node: n_u32 }
+            }
+            chi += 1u64
+        }
+        ni += 1u64
+    }
+
+    // Iterative 3-color DFS across all nodes (zero heap allocations for scenes with <= 64 nodes)
+    if n_nodes > 0u64 {
+        if n_nodes <= 64u64 {
+            let color: [u8; 64] = [0u8; 64]
+            let stack_node: [u32; 64] = [0u32; 64]
+            let stack_child: [u64; 64] = [0u64; 64]
+            let sp: u64 = 0u64
+
+            let root_i: u64 = 0u64
+            while root_i < n_nodes {
+                if color[root_i] == 0u8 {
+                    color[root_i] = 1u8
+                    stack_node[0u64] = root_i.to_u32()
+                    stack_child[0u64] = 0u64
+                    sp = 1u64
+
+                    while sp > 0u64 {
+                        let top: u64 = sp - 1u64
+                        let cur: u32 = stack_node[top]
+                        let cpos: u64 = stack_child[top]
+                        let n_children: u64 = doc.nodes[cur.to_u64()].children.len()
+                        if cpos < n_children {
+                            let nxt: u32 = doc.nodes[cur.to_u64()].children[cpos]
+                            stack_child[top] = cpos + 1u64
+                            let st: u8 = color[nxt.to_u64()]
+                            if st == 1u8 {
+                                fail GltfError.NodeCycle { node: nxt }
+                            } else if st == 0u8 {
+                                color[nxt.to_u64()] = 1u8
+                                stack_node[sp] = nxt
+                                stack_child[sp] = 0u64
+                                sp += 1u64
+                            }
+                        } else {
+                            color[cur.to_u64()] = 2u8
+                            sp -= 1u64
+                        }
+                    }
+                }
+                root_i += 1u64
+            }
+
+            // Single-parent tree invariant check (zero heap allocations for <= 64 nodes)
+            let pcnt: [u8; 64] = [0u8; 64]
+            let pi: u64 = 0u64
+            while pi < n_nodes {
+                let nch: u64 = doc.nodes[pi].children.len()
+                let ci2: u64 = 0u64
+                while ci2 < nch {
+                    let ch: u32 = doc.nodes[pi].children[ci2]
+                    if pcnt[ch.to_u64()] >= 1u8 {
+                        fail GltfError.NodeMultipleParents { node: ch }
+                    }
+                    pcnt[ch.to_u64()] = 1u8
+                    ci2 += 1u64
+                }
+                pi += 1u64
+            }
+        } else {
+            let color: Vec<u8> = Vec.filled<u8>(n_nodes, 0u8)
+            let stack_node: Vec<u32> = Vec.with_capacity<u32>(32u64)
+            let stack_child: Vec<u64> = Vec.with_capacity<u64>(32u64)
+
+            let root_i: u64 = 0u64
+            while root_i < n_nodes {
+                if color[root_i] == 0u8 {
+                    color[root_i] = 1u8
+                    stack_node.push(root_i.to_u32())
+                    stack_child.push(0u64)
+
+                    while !stack_node.is_empty() {
+                        let top: u64 = stack_node.len() - 1u64
+                        let cur: u32 = stack_node[top]
+                        let cpos: u64 = stack_child[top]
+                        let n_children: u64 = doc.nodes[cur.to_u64()].children.len()
+                        if cpos < n_children {
+                            let nxt: u32 = doc.nodes[cur.to_u64()].children[cpos]
+                            stack_child[top] = cpos + 1u64
+                            let st: u8 = color[nxt.to_u64()]
+                            if st == 1u8 {
+                                fail GltfError.NodeCycle { node: nxt }
+                            } else if st == 0u8 {
+                                color[nxt.to_u64()] = 1u8
+                                stack_node.push(nxt)
+                                stack_child.push(0u64)
+                            }
+                        } else {
+                            color[cur.to_u64()] = 2u8
+                            let _ = stack_node.pop() ?? 0u32
+                            let _ = stack_child.pop() ?? 0u64
+                        }
+                    }
+                }
+                root_i += 1u64
+            }
+
+            let pcnt: Vec<u8> = Vec.filled<u8>(n_nodes, 0u8)
+            let pi: u64 = 0u64
+            while pi < n_nodes {
+                let nch: u64 = doc.nodes[pi].children.len()
+                let ci2: u64 = 0u64
+                while ci2 < nch {
+                    let ch: u32 = doc.nodes[pi].children[ci2]
+                    if pcnt[ch.to_u64()] >= 1u8 {
+                        fail GltfError.NodeMultipleParents { node: ch }
+                    }
+                    pcnt[ch.to_u64()] = 1u8
+                    ci2 += 1u64
+                }
+                pi += 1u64
+            }
+        }
+    }
+
+    // 14. Skins
+    let ski: u64 = 0u64
+    while ski < n_skins {
+        let sk: view Skin = doc.skins[ski]
+        let s_u32: u32 = ski.to_u32()
+        if sk.joints.is_empty() {
+            fail GltfError.InvalidSkin { skin: s_u32 }
+        }
+        let ji: u64 = 0u64
+        while ji < sk.joints.len() {
+            let jn: u32 = sk.joints[ji]
+            if jn.to_u64() >= n_nodes {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Skin,
+                    index: s_u32,
+                    target: .Node,
+                    ref_index: jn,
+                }
+            }
+            ji += 1u64
+        }
+        if sk.skeleton is .Some(skel) {
+            if skel.to_u64() >= n_nodes {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Skin,
+                    index: s_u32,
+                    target: .Node,
+                    ref_index: skel,
+                }
+            }
+        }
+        if sk.inverse_bind_matrices is .Some(ibm_idx) {
+            if ibm_idx.to_u64() >= n_accessors {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Skin,
+                    index: s_u32,
+                    target: .Accessor,
+                    ref_index: ibm_idx,
+                }
+            }
+            let ia: view Accessor = doc.accessors[ibm_idx.to_u64()]
+            if !(ia.accessor_type is .Mat4) || !(ia.component_type is .F32) || ia.count < sk.joints.len() {
+                fail GltfError.InvalidSkin { skin: s_u32 }
+            }
+        }
+        ski += 1u64
+    }
+
+    // 15. Animations
+    let ani: u64 = 0u64
+    while ani < doc.animations.len() {
+        let anim: view Animation = doc.animations[ani]
+        let a_u32: u32 = ani.to_u32()
+        let n_asmp: u64 = anim.samplers.len()
+
+        let si: u64 = 0u64
+        while si < n_asmp {
+            let smp: AnimationSampler = anim.samplers[si]
+            if smp.input.to_u64() >= n_accessors {
+                fail GltfError.IndexOutOfBounds {
+                    section: .AnimSampler,
+                    index: a_u32,
+                    target: .Accessor,
+                    ref_index: smp.input,
+                }
+            }
+            if smp.output.to_u64() >= n_accessors {
+                fail GltfError.IndexOutOfBounds {
+                    section: .AnimSampler,
+                    index: a_u32,
+                    target: .Accessor,
+                    ref_index: smp.output,
+                }
+            }
+            let in_acc: view Accessor = doc.accessors[smp.input.to_u64()]
+            if !(in_acc.accessor_type is .Scalar) || !(in_acc.component_type is .F32) {
+                fail GltfError.InvalidAnimation { animation: a_u32, detail: si.to_u32() }
+            }
+            si += 1u64
+        }
+
+        let chi: u64 = 0u64
+        while chi < anim.channels.len() {
+            let ch: AnimationChannel = anim.channels[chi]
+            if ch.sampler.to_u64() >= n_asmp {
+                fail GltfError.IndexOutOfBounds {
+                    section: .Channel,
+                    index: a_u32,
+                    target: .AnimSampler,
+                    ref_index: ch.sampler,
+                }
+            }
+            if ch.target.node is .Some(tn) {
+                if tn.to_u64() >= n_nodes {
+                    fail GltfError.IndexOutOfBounds {
+                        section: .Channel,
+                        index: a_u32,
+                        target: .Node,
+                        ref_index: tn,
+                    }
+                }
+                if doc.nodes[tn.to_u64()].matrix.is_some() {
+                    fail GltfError.InvalidAnimation { animation: a_u32, detail: tn }
+                }
+            }
+            chi += 1u64
+        }
+        ani += 1u64
+    }
+}

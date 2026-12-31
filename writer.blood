@@ -1,0 +1,580 @@
+/// Khronos glTF 2.0 JSON & GLB serializer built directly on `std.json.Writer`.
+///
+/// Produces compact, strictly RFC 8259 compliant glTF 2.0 JSON with full round-trip
+/// fidelity across all document sections, plus `write_glb` packaging with 4-byte chunk
+/// alignment (`0x20` JSON padding, `0x00` BIN padding).
+namespace gltf_glb
+
+priv fn write_u32_array(mut w: std.json.Writer, key: str, items: Vec<u32>) {
+    w.key(key)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.u64(items[i].to_u64())
+        i += 1u64
+    }
+    w.end_array()
+}
+
+priv fn write_f64_vec(mut w: std.json.Writer, key: str, items: Vec<f64>) {
+    w.key(key)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.f64(items[i])
+        i += 1u64
+    }
+    w.end_array()
+}
+
+priv fn write_f64_arr3(mut w: std.json.Writer, key: str, a: [f64; 3]) {
+    w.key(key)
+    w.begin_array()
+    w.f64(a[0u64])
+    w.f64(a[1u64])
+    w.f64(a[2u64])
+    w.end_array()
+}
+
+priv fn write_f64_arr4(mut w: std.json.Writer, key: str, a: [f64; 4]) {
+    w.key(key)
+    w.begin_array()
+    w.f64(a[0u64])
+    w.f64(a[1u64])
+    w.f64(a[2u64])
+    w.f64(a[3u64])
+    w.end_array()
+}
+
+priv fn write_f64_arr16(mut w: std.json.Writer, key: str, a: [f64; 16]) {
+    w.key(key)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w.f64(a[i])
+        i += 1u64
+    }
+    w.end_array()
+}
+
+priv fn write_str_vec(mut w: std.json.Writer, key: str, items: Vec<str>) {
+    w.key(key)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.str(items[i])
+        i += 1u64
+    }
+    w.end_array()
+}
+
+priv fn write_texture_info(mut w: std.json.Writer, key: str, ti: TextureInfo) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("index", ti.index.to_u64())
+    if ti.tex_coord != 0u32 {
+        w.field_u64("texCoord", ti.tex_coord.to_u64())
+    }
+    w.end_object()
+}
+
+priv fn write_normal_texture_info(mut w: std.json.Writer, key: str, nt: NormalTextureInfo) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("index", nt.index.to_u64())
+    if nt.tex_coord != 0u32 {
+        w.field_u64("texCoord", nt.tex_coord.to_u64())
+    }
+    if nt.scale != 1.0 {
+        w.field_f64("scale", nt.scale)
+    }
+    w.end_object()
+}
+
+priv fn write_occlusion_texture_info(mut w: std.json.Writer, key: str, ot: OcclusionTextureInfo) {
+    w.key(key)
+    w.begin_object()
+    w.field_u64("index", ot.index.to_u64())
+    if ot.tex_coord != 0u32 {
+        w.field_u64("texCoord", ot.tex_coord.to_u64())
+    }
+    if ot.strength != 1.0 {
+        w.field_f64("strength", ot.strength)
+    }
+    w.end_object()
+}
+
+priv fn is_default_base_color(c: [f64; 4]) -> bool {
+    c[0u64] == 1.0 && c[1u64] == 1.0 && c[2u64] == 1.0 && c[3u64] == 1.0
+}
+
+priv fn is_default_emissive(c: [f64; 3]) -> bool {
+    c[0u64] == 0.0 && c[1u64] == 0.0 && c[2u64] == 0.0
+}
+
+priv fn write_document_to_writer(doc: GltfDocument, mut w: std.json.Writer) {
+    w.begin_object()
+
+    // asset (required)
+    w.key("asset")
+    w.begin_object()
+    w.field_str("version", doc.asset.version)
+    if doc.asset.min_version is .Some(mv) {
+        w.field_str("minVersion", mv)
+    }
+    if doc.asset.generator is .Some(gen) {
+        w.field_str("generator", gen)
+    }
+    if doc.asset.copyright is .Some(cp) {
+        w.field_str("copyright", cp)
+    }
+    w.end_object()
+
+    if !doc.extensions_used.is_empty() {
+        write_str_vec(mut w, "extensionsUsed", doc.extensions_used)
+    }
+    if !doc.extensions_required.is_empty() {
+        write_str_vec(mut w, "extensionsRequired", doc.extensions_required)
+    }
+
+    if doc.scene is .Some(si) {
+        w.field_u64("scene", si.to_u64())
+    }
+
+    // scenes
+    if !doc.scenes.is_empty() {
+        w.key("scenes")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.scenes.len() {
+            let sc: view Scene = doc.scenes[i]
+            w.begin_object()
+            if sc.name is .Some(nm) {
+                w.field_str("name", nm)
+            }
+            if !sc.nodes.is_empty() {
+                write_u32_array(mut w, "nodes", sc.nodes)
+            }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // nodes
+    if !doc.nodes.is_empty() {
+        w.key("nodes")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.nodes.len() {
+            let n: view Node = doc.nodes[i]
+            w.begin_object()
+            if n.name is .Some(nm) { w.field_str("name", nm) }
+            if n.camera is .Some(c) { w.field_u64("camera", c.to_u64()) }
+            if !n.children.is_empty() { write_u32_array(mut w, "children", n.children) }
+            if n.skin is .Some(s) { w.field_u64("skin", s.to_u64()) }
+            if n.matrix is .Some(m) { write_f64_arr16(mut w, "matrix", m) }
+            if n.mesh is .Some(m) { w.field_u64("mesh", m.to_u64()) }
+            if n.translation is .Some(t) { write_f64_arr3(mut w, "translation", t) }
+            if n.rotation is .Some(r) { write_f64_arr4(mut w, "rotation", r) }
+            if n.scale is .Some(s) { write_f64_arr3(mut w, "scale", s) }
+            if !n.weights.is_empty() { write_f64_vec(mut w, "weights", n.weights) }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // meshes
+    if !doc.meshes.is_empty() {
+        w.key("meshes")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.meshes.len() {
+            let mesh: view Mesh = doc.meshes[i]
+            w.begin_object()
+            if mesh.name is .Some(nm) { w.field_str("name", nm) }
+            w.key("primitives")
+            w.begin_array()
+            let pi: u64 = 0u64
+            while pi < mesh.primitives.len() {
+                let prim: view Primitive = mesh.primitives[pi]
+                w.begin_object()
+                w.key("attributes")
+                w.begin_object()
+                let ai: u64 = 0u64
+                while ai < prim.attributes.len() {
+                    let key_str: str = prim.attributes[ai].semantic.to_key()
+                    w.field_u64(key_str, prim.attributes[ai].accessor.to_u64())
+                    ai += 1u64
+                }
+                w.end_object()
+                if prim.indices is .Some(idx) {
+                    w.field_u64("indices", idx.to_u64())
+                }
+                if prim.material is .Some(mat) {
+                    w.field_u64("material", mat.to_u64())
+                }
+                if !(prim.mode is .Triangles) {
+                    w.field_u64("mode", prim.mode.to_gl().to_u64())
+                }
+                if !prim.targets.is_empty() {
+                    w.key("targets")
+                    w.begin_array()
+                    let ti: u64 = 0u64
+                    while ti < prim.targets.len() {
+                        let mt: MorphTarget = prim.targets[ti]
+                        w.begin_object()
+                        if mt.position is .Some(p) { w.field_u64("POSITION", p.to_u64()) }
+                        if mt.normal is .Some(n) { w.field_u64("NORMAL", n.to_u64()) }
+                        if mt.tangent is .Some(t) { w.field_u64("TANGENT", t.to_u64()) }
+                        w.end_object()
+                        ti += 1u64
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+                pi += 1u64
+            }
+            w.end_array()
+            if !mesh.weights.is_empty() {
+                write_f64_vec(mut w, "weights", mesh.weights)
+            }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // accessors
+    if !doc.accessors.is_empty() {
+        w.key("accessors")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.accessors.len() {
+            let acc: view Accessor = doc.accessors[i]
+            w.begin_object()
+            if acc.name is .Some(nm) { w.field_str("name", nm) }
+            if acc.buffer_view is .Some(bv) { w.field_u64("bufferView", bv.to_u64()) }
+            if acc.byte_offset != 0u64 { w.field_u64("byteOffset", acc.byte_offset) }
+            w.field_u64("componentType", acc.component_type.to_gl().to_u64())
+            if acc.normalized { w.field_bool("normalized", true) }
+            w.field_u64("count", acc.count)
+            w.field_str("type", acc.accessor_type.to_str())
+            if acc.min is .Some(mv) { write_f64_vec(mut w, "min", mv) }
+            if acc.max is .Some(mv) { write_f64_vec(mut w, "max", mv) }
+            if acc.sparse is .Some(sp) {
+                w.key("sparse")
+                w.begin_object()
+                w.field_u64("count", sp.count)
+                w.key("indices")
+                w.begin_object()
+                w.field_u64("bufferView", sp.indices.buffer_view.to_u64())
+                if sp.indices.byte_offset != 0u64 {
+                    w.field_u64("byteOffset", sp.indices.byte_offset)
+                }
+                w.field_u64("componentType", sp.indices.component_type.to_gl().to_u64())
+                w.end_object()
+                w.key("values")
+                w.begin_object()
+                w.field_u64("bufferView", sp.values.buffer_view.to_u64())
+                if sp.values.byte_offset != 0u64 {
+                    w.field_u64("byteOffset", sp.values.byte_offset)
+                }
+                w.end_object()
+                w.end_object()
+            }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // bufferViews
+    if !doc.buffer_views.is_empty() {
+        w.key("bufferViews")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.buffer_views.len() {
+            let bv: view BufferView = doc.buffer_views[i]
+            w.begin_object()
+            if bv.name is .Some(nm) { w.field_str("name", nm) }
+            w.field_u64("buffer", bv.buffer.to_u64())
+            if bv.byte_offset != 0u64 { w.field_u64("byteOffset", bv.byte_offset) }
+            w.field_u64("byteLength", bv.byte_length)
+            if bv.byte_stride is .Some(st) { w.field_u64("byteStride", st) }
+            if bv.target is .Some(tg) { w.field_u64("target", tg.to_gl().to_u64()) }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // buffers
+    if !doc.buffers.is_empty() {
+        w.key("buffers")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.buffers.len() {
+            let buf: view Buffer = doc.buffers[i]
+            w.begin_object()
+            if buf.name is .Some(nm) { w.field_str("name", nm) }
+            if buf.uri is .Some(u) { w.field_str("uri", u) }
+            w.field_u64("byteLength", buf.byte_length)
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // materials
+    if !doc.materials.is_empty() {
+        w.key("materials")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.materials.len() {
+            let mat: view Material = doc.materials[i]
+            w.begin_object()
+            if mat.name is .Some(nm) { w.field_str("name", nm) }
+            let pbr: view PbrMetallicRoughness = mat.pbr_metallic_roughness
+            let has_pbr: bool = !is_default_base_color(pbr.base_color_factor)
+                || pbr.base_color_texture.is_some()
+                || pbr.metallic_factor != 1.0
+                || pbr.roughness_factor != 1.0
+                || pbr.metallic_roughness_texture.is_some()
+            if has_pbr {
+                w.key("pbrMetallicRoughness")
+                w.begin_object()
+                if !is_default_base_color(pbr.base_color_factor) {
+                    write_f64_arr4(mut w, "baseColorFactor", pbr.base_color_factor)
+                }
+                if pbr.base_color_texture is .Some(ti) {
+                    write_texture_info(mut w, "baseColorTexture", ti)
+                }
+                if pbr.metallic_factor != 1.0 {
+                    w.field_f64("metallicFactor", pbr.metallic_factor)
+                }
+                if pbr.roughness_factor != 1.0 {
+                    w.field_f64("roughnessFactor", pbr.roughness_factor)
+                }
+                if pbr.metallic_roughness_texture is .Some(ti) {
+                    write_texture_info(mut w, "metallicRoughnessTexture", ti)
+                }
+                w.end_object()
+            }
+            if mat.normal_texture is .Some(nt) {
+                write_normal_texture_info(mut w, "normalTexture", nt)
+            }
+            if mat.occlusion_texture is .Some(ot) {
+                write_occlusion_texture_info(mut w, "occlusionTexture", ot)
+            }
+            if mat.emissive_texture is .Some(et) {
+                write_texture_info(mut w, "emissiveTexture", et)
+            }
+            if !is_default_emissive(mat.emissive_factor) {
+                write_f64_arr3(mut w, "emissiveFactor", mat.emissive_factor)
+            }
+            if !(mat.alpha_mode is .Opaque) {
+                w.field_str("alphaMode", mat.alpha_mode.to_str())
+            }
+            if mat.alpha_cutoff != 0.5 {
+                w.field_f64("alphaCutoff", mat.alpha_cutoff)
+            }
+            if mat.double_sided {
+                w.field_bool("doubleSided", true)
+            }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // textures
+    if !doc.textures.is_empty() {
+        w.key("textures")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.textures.len() {
+            let tx: view Texture = doc.textures[i]
+            w.begin_object()
+            if tx.name is .Some(nm) { w.field_str("name", nm) }
+            if tx.sampler is .Some(s) { w.field_u64("sampler", s.to_u64()) }
+            if tx.source is .Some(s) { w.field_u64("source", s.to_u64()) }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // samplers
+    if !doc.samplers.is_empty() {
+        w.key("samplers")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.samplers.len() {
+            let smp: view Sampler = doc.samplers[i]
+            w.begin_object()
+            if smp.name is .Some(nm) { w.field_str("name", nm) }
+            if smp.mag_filter is .Some(f) { w.field_u64("magFilter", f.to_gl().to_u64()) }
+            if smp.min_filter is .Some(f) { w.field_u64("minFilter", f.to_gl().to_u64()) }
+            if !(smp.wrap_s is .Repeat) { w.field_u64("wrapS", smp.wrap_s.to_gl().to_u64()) }
+            if !(smp.wrap_t is .Repeat) { w.field_u64("wrapT", smp.wrap_t.to_gl().to_u64()) }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // images
+    if !doc.images.is_empty() {
+        w.key("images")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.images.len() {
+            let img: view Image = doc.images[i]
+            w.begin_object()
+            if img.name is .Some(nm) { w.field_str("name", nm) }
+            if img.uri is .Some(u) { w.field_str("uri", u) }
+            if img.mime_type is .Some(mt) { w.field_str("mimeType", mt) }
+            if img.buffer_view is .Some(bv) { w.field_u64("bufferView", bv.to_u64()) }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // cameras
+    if !doc.cameras.is_empty() {
+        w.key("cameras")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.cameras.len() {
+            let cam: view Camera = doc.cameras[i]
+            w.begin_object()
+            if cam.name is .Some(nm) { w.field_str("name", nm) }
+            match cam.projection {
+                .Perspective(pc) => {
+                    w.field_str("type", "perspective")
+                    w.key("perspective")
+                    w.begin_object()
+                    if pc.aspect_ratio is .Some(ar) { w.field_f64("aspectRatio", ar) }
+                    w.field_f64("yfov", pc.yfov)
+                    if pc.zfar is .Some(zf) { w.field_f64("zfar", zf) }
+                    w.field_f64("znear", pc.znear)
+                    w.end_object()
+                },
+                .Orthographic(oc) => {
+                    w.field_str("type", "orthographic")
+                    w.key("orthographic")
+                    w.begin_object()
+                    w.field_f64("xmag", oc.xmag)
+                    w.field_f64("ymag", oc.ymag)
+                    w.field_f64("zfar", oc.zfar)
+                    w.field_f64("znear", oc.znear)
+                    w.end_object()
+                },
+            }
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // skins
+    if !doc.skins.is_empty() {
+        w.key("skins")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.skins.len() {
+            let sk: view Skin = doc.skins[i]
+            w.begin_object()
+            if sk.name is .Some(nm) { w.field_str("name", nm) }
+            if sk.inverse_bind_matrices is .Some(ibm) {
+                w.field_u64("inverseBindMatrices", ibm.to_u64())
+            }
+            if sk.skeleton is .Some(skel) {
+                w.field_u64("skeleton", skel.to_u64())
+            }
+            write_u32_array(mut w, "joints", sk.joints)
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    // animations
+    if !doc.animations.is_empty() {
+        w.key("animations")
+        w.begin_array()
+        let i: u64 = 0u64
+        while i < doc.animations.len() {
+            let anim: view Animation = doc.animations[i]
+            w.begin_object()
+            if anim.name is .Some(nm) { w.field_str("name", nm) }
+            w.key("channels")
+            w.begin_array()
+            let ci: u64 = 0u64
+            while ci < anim.channels.len() {
+                let ch: AnimationChannel = anim.channels[ci]
+                w.begin_object()
+                w.field_u64("sampler", ch.sampler.to_u64())
+                w.key("target")
+                w.begin_object()
+                if ch.target.node is .Some(nd) { w.field_u64("node", nd.to_u64()) }
+                w.field_str("path", ch.target.path.to_str())
+                w.end_object()
+                w.end_object()
+                ci += 1u64
+            }
+            w.end_array()
+            w.key("samplers")
+            w.begin_array()
+            let si: u64 = 0u64
+            while si < anim.samplers.len() {
+                let smp: AnimationSampler = anim.samplers[si]
+                w.begin_object()
+                w.field_u64("input", smp.input.to_u64())
+                if !(smp.interpolation is .Linear) {
+                    w.field_str("interpolation", smp.interpolation.to_str())
+                }
+                w.field_u64("output", smp.output.to_u64())
+                w.end_object()
+                si += 1u64
+            }
+            w.end_array()
+            w.end_object()
+            i += 1u64
+        }
+        w.end_array()
+    }
+
+    w.end_object()
+}
+
+/// Serializes `doc` as compact RFC 8259 glTF 2.0 JSON into a `str`.
+pub fn write_gltf_json(doc: GltfDocument) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    write_document_to_writer(doc, mut w)
+    w.finish()
+}
+
+/// Serializes `doc` as compact RFC 8259 glTF 2.0 JSON UTF-8 bytes into a `Vec<u8>`.
+pub fn write_gltf_json_bytes(doc: GltfDocument) -> Vec<u8> {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    write_document_to_writer(doc, mut w)
+    w.finish_bytes().into_vec()
+}
+
+/// Appends compact RFC 8259 glTF 2.0 JSON for `doc` into `out`.
+pub fn write_gltf_json_into(doc: GltfDocument, mut out: std.bytes.Bytes) {
+    let w: std.json.Writer = std.json.Writer.with_capacity(512u64)
+    write_document_to_writer(doc, mut w)
+    let b: std.bytes.Bytes = w.finish_bytes()
+    out.push_bytes(b.view_of())
+}
+
+/// Serializes `doc` and optional binary payload `bin` into a complete GLB 2.0 container.
+pub fn write_glb(doc: GltfDocument, bin: Option<[u8]>) -> Vec<u8> fails { GltfError } {
+    let json_bytes: Vec<u8> = write_gltf_json_bytes(doc)
+    encode_glb(json_bytes.view_of(), bin)?
+}

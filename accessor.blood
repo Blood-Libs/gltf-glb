@@ -1,0 +1,846 @@
+/// High-speed typed binary geometry & accessor readers over `[u8]` buffers.
+///
+/// Reads directly from the GLB BIN chunk (or decoded `data:` base64 buffer) using
+/// `std.bytes.load_u16_le` / `std.bytes.load_u32_le` / `std.f32.from_bits` with full
+/// support for interleaved `byteStride`, normalized integer components, and `sparse`
+/// accessor overrides — with zero intermediate copies on the streaming cursor paths.
+namespace gltf_glb
+
+// ---------------------------------------------------------------------------
+// Internal slice resolution and normalization helpers
+// ---------------------------------------------------------------------------
+
+priv struct AccessorViewPlan {
+    pub has_base: bool
+    pub base_start: u64
+    pub base_end: u64
+    pub stride: u64
+    pub count: u64
+    pub comp_type: ComponentType
+    pub normalized: bool
+    pub has_sparse: bool
+    pub sparse_count: u64
+    pub sparse_idx_start: u64
+    pub sparse_idx_end: u64
+    pub sparse_idx_type: ComponentType
+    pub sparse_val_start: u64
+    pub sparse_val_end: u64
+}
+
+priv fn plan_accessor_view(
+    doc: GltfDocument,
+    acc_idx: u32,
+    want_type: AccessorType,
+    allow_int_comp: bool,
+    buffer_len: u64,
+) -> AccessorViewPlan fails { GltfError } {
+    if acc_idx.to_u64() >= doc.accessors.len() {
+        fail GltfError.IndexOutOfBounds {
+            section: .Root,
+            index: 0u32,
+            target: .Accessor,
+            ref_index: acc_idx,
+        }
+    }
+    let acc: view Accessor = doc.accessors[acc_idx.to_u64()]
+    if acc.accessor_type != want_type {
+        fail GltfError.IncompatibleAccessorType { accessor: acc_idx }
+    }
+    if !allow_int_comp && !(acc.component_type is .F32) {
+        fail GltfError.IncompatibleAccessorType { accessor: acc_idx }
+    }
+
+    let elem_size: u64 = acc.accessor_type.element_byte_size(acc.component_type)
+    let has_base: bool = false
+    let base_start: u64 = 0u64
+    let base_end: u64 = 0u64
+    let stride: u64 = elem_size
+
+    if acc.buffer_view is .Some(bv_idx) {
+        if bv_idx.to_u64() >= doc.buffer_views.len() {
+            fail GltfError.IndexOutOfBounds {
+                section: .Accessor,
+                index: acc_idx,
+                target: .BufferView,
+                ref_index: bv_idx,
+            }
+        }
+        let bv: view BufferView = doc.buffer_views[bv_idx.to_u64()]
+        if bv.byte_stride is .Some(st) {
+            if st < elem_size {
+                fail GltfError.AccessorStrideTooSmall {
+                    accessor: acc_idx,
+                    stride: st,
+                    elem_size,
+                }
+            }
+            stride = st
+        }
+        has_base = true
+        let bv_end: u64 = checked_add_u64(bv.byte_offset, bv.byte_length)?
+        if bv_end > buffer_len {
+            fail GltfError.BufferTooShort {
+                buffer: bv.buffer,
+                expected: bv_end,
+                actual: buffer_len,
+            }
+        }
+        base_start = checked_add_u64(bv.byte_offset, acc.byte_offset)?
+        if acc.count == 0u64 {
+            if acc.byte_offset > bv.byte_length {
+                fail GltfError.AccessorOutOfBounds {
+                    accessor: acc_idx,
+                    needed: acc.byte_offset,
+                    view_len: bv.byte_length,
+                }
+            }
+            base_end = base_start
+        } else {
+            let span: u64 = checked_add_u64(checked_mul_u64(stride, acc.count - 1u64)?, elem_size)?
+            let needed: u64 = checked_add_u64(acc.byte_offset, span)?
+            if needed > bv.byte_length {
+                fail GltfError.AccessorOutOfBounds {
+                    accessor: acc_idx,
+                    needed,
+                    view_len: bv.byte_length,
+                }
+            }
+            base_end = checked_add_u64(base_start, span)?
+        }
+    }
+
+    let has_sparse: bool = false
+    let sparse_count: u64 = 0u64
+    let sparse_idx_start: u64 = 0u64
+    let sparse_idx_end: u64 = 0u64
+    let sparse_idx_type: ComponentType = .U32
+    let sparse_val_start: u64 = 0u64
+    let sparse_val_end: u64 = 0u64
+
+    if acc.sparse is .Some(sp) {
+        if sp.count > acc.count || !sp.indices.component_type.is_index_type() {
+            fail GltfError.AccessorSparseInvalid { accessor: acc_idx }
+        }
+        if sp.indices.buffer_view.to_u64() >= doc.buffer_views.len() {
+            fail GltfError.IndexOutOfBounds {
+                section: .Sparse,
+                index: acc_idx,
+                target: .BufferView,
+                ref_index: sp.indices.buffer_view,
+            }
+        }
+        if sp.values.buffer_view.to_u64() >= doc.buffer_views.len() {
+            fail GltfError.IndexOutOfBounds {
+                section: .Sparse,
+                index: acc_idx,
+                target: .BufferView,
+                ref_index: sp.values.buffer_view,
+            }
+        }
+        let ibv: view BufferView = doc.buffer_views[sp.indices.buffer_view.to_u64()]
+        let vbv: view BufferView = doc.buffer_views[sp.values.buffer_view.to_u64()]
+        let ibv_end: u64 = checked_add_u64(ibv.byte_offset, ibv.byte_length)?
+        let vbv_end: u64 = checked_add_u64(vbv.byte_offset, vbv.byte_length)?
+        if ibv_end > buffer_len {
+            fail GltfError.BufferTooShort { buffer: ibv.buffer, expected: ibv_end, actual: buffer_len }
+        }
+        if vbv_end > buffer_len {
+            fail GltfError.BufferTooShort { buffer: vbv.buffer, expected: vbv_end, actual: buffer_len }
+        }
+
+        let idx_size: u64 = sp.indices.component_type.byte_size()
+        let idx_bytes: u64 = checked_mul_u64(sp.count, idx_size)?
+        let idx_rel_end: u64 = checked_add_u64(sp.indices.byte_offset, idx_bytes)?
+        if idx_rel_end > ibv.byte_length {
+            fail GltfError.AccessorOutOfBounds {
+                accessor: acc_idx,
+                needed: idx_rel_end,
+                view_len: ibv.byte_length,
+            }
+        }
+        let val_bytes: u64 = checked_mul_u64(sp.count, elem_size)?
+        let val_rel_end: u64 = checked_add_u64(sp.values.byte_offset, val_bytes)?
+        if val_rel_end > vbv.byte_length {
+            fail GltfError.AccessorOutOfBounds {
+                accessor: acc_idx,
+                needed: val_rel_end,
+                view_len: vbv.byte_length,
+            }
+        }
+
+        has_sparse = true
+        sparse_count = sp.count
+        sparse_idx_start = checked_add_u64(ibv.byte_offset, sp.indices.byte_offset)?
+        sparse_idx_end = checked_add_u64(sparse_idx_start, idx_bytes)?
+        sparse_idx_type = sp.indices.component_type
+        sparse_val_start = checked_add_u64(vbv.byte_offset, sp.values.byte_offset)?
+        sparse_val_end = checked_add_u64(sparse_val_start, val_bytes)?
+    }
+
+    AccessorViewPlan {
+        has_base,
+        base_start,
+        base_end,
+        stride,
+        count: acc.count,
+        comp_type: acc.component_type,
+        normalized: acc.normalized,
+        has_sparse,
+        sparse_count,
+        sparse_idx_start,
+        sparse_idx_end,
+        sparse_idx_type,
+        sparse_val_start,
+        sparse_val_end,
+    }
+}
+
+@inline(always)
+priv fn load_f32_le(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+@inline(always)
+priv fn load_index_at(data: [u8], at: u64, ct: ComponentType) -> u32 {
+    match ct {
+        .U8 => data[at].to_u32(),
+        .U16 => std.bytes.load_u16_le(data, at).to_u32(),
+        .U32 => std.bytes.load_u32_le(data, at),
+        _ => 0u32,
+    }
+}
+
+@inline(always)
+priv fn load_component_f32(data: [u8], at: u64, ct: ComponentType, normalized: bool) -> f32 {
+    match ct {
+        .F32 => load_f32_le(data, at),
+        .U8 => {
+            let v: f32 = data[at].to_f32()
+            if normalized { v / 255.0f32 } else { v }
+        },
+        .I8 => {
+            let v: f32 = data[at].to_i8().to_f32()
+            if normalized {
+                let s: f32 = v / 127.0f32
+                if s < -1.0f32 { -1.0f32 } else { s }
+            } else {
+                v
+            }
+        },
+        .U16 => {
+            let v: f32 = std.bytes.load_u16_le(data, at).to_f32()
+            if normalized { v / 65535.0f32 } else { v }
+        },
+        .I16 => {
+            let v: f32 = std.bytes.load_i16_le(data, at).to_f32()
+            if normalized {
+                let s: f32 = v / 32767.0f32
+                if s < -1.0f32 { -1.0f32 } else { s }
+            } else {
+                v
+            }
+        },
+        .U32 => std.bytes.load_u32_le(data, at).to_f32(),
+    }
+}
+
+@inline(always)
+priv fn load_vec2_at(data: [u8], at: u64, ct: ComponentType, normalized: bool) -> [f32; 2] {
+    if ct is .F32 {
+        [load_f32_le(data, at), load_f32_le(data, at + 4u64)]
+    } else {
+        let cs: u64 = ct.byte_size()
+        [
+            load_component_f32(data, at, ct, normalized),
+            load_component_f32(data, at + cs, ct, normalized),
+        ]
+    }
+}
+
+@inline(always)
+priv fn load_vec3_at(data: [u8], at: u64, ct: ComponentType, normalized: bool) -> [f32; 3] {
+    if ct is .F32 {
+        [
+            load_f32_le(data, at),
+            load_f32_le(data, at + 4u64),
+            load_f32_le(data, at + 8u64),
+        ]
+    } else {
+        let cs: u64 = ct.byte_size()
+        [
+            load_component_f32(data, at, ct, normalized),
+            load_component_f32(data, at + cs, ct, normalized),
+            load_component_f32(data, at + cs * 2u64, ct, normalized),
+        ]
+    }
+}
+
+@inline(always)
+priv fn load_vec4_at(data: [u8], at: u64, ct: ComponentType, normalized: bool) -> [f32; 4] {
+    if ct is .F32 {
+        [
+            load_f32_le(data, at),
+            load_f32_le(data, at + 4u64),
+            load_f32_le(data, at + 8u64),
+            load_f32_le(data, at + 12u64),
+        ]
+    } else {
+        let cs: u64 = ct.byte_size()
+        [
+            load_component_f32(data, at, ct, normalized),
+            load_component_f32(data, at + cs, ct, normalized),
+            load_component_f32(data, at + cs * 2u64, ct, normalized),
+            load_component_f32(data, at + cs * 3u64, ct, normalized),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation streaming cursors over `[u8]`
+// ---------------------------------------------------------------------------
+
+/// Streaming zero-allocation cursor for `SCALAR` index accessors (`U8`, `U16`, `U32`),
+/// supporting `byteStride` and `sparse` overrides.
+pub struct IndexCursor {
+    priv base: [u8]
+    priv has_base: bool
+    priv base_pos: u64
+    priv stride: u64
+    priv comp_type: ComponentType
+    priv idx: u64
+    priv count: u64
+    priv sparse_idx: [u8]
+    priv sparse_val: [u8]
+    priv sparse_idx_type: ComponentType
+    priv sparse_pos: u64
+    priv sparse_count: u64
+    priv next_sparse_index: u64
+}
+
+/// Opens a zero-allocation `IndexCursor` for `accessor_idx` over `buffer_data`.
+pub fn open_index_cursor(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> IndexCursor from { buffer_data } fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Scalar, true, buffer_data.len())?
+    if !plan.comp_type.is_index_type() {
+        fail GltfError.IncompatibleAccessorType { accessor: accessor_idx }
+    }
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+    let first_sparse: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    IndexCursor {
+        base,
+        has_base: plan.has_base,
+        base_pos: 0u64,
+        stride: plan.stride,
+        comp_type: plan.comp_type,
+        idx: 0u64,
+        count: plan.count,
+        sparse_idx: s_idx,
+        sparse_val: s_val,
+        sparse_idx_type: plan.sparse_idx_type,
+        sparse_pos: 0u64,
+        sparse_count: plan.sparse_count,
+        next_sparse_index: first_sparse,
+    }
+}
+
+/// Returns remaining unread element count.
+@inline(always)
+pub fn IndexCursor.remaining(c: IndexCursor) -> u64 {
+    c.count - c.idx
+}
+
+/// Returns the next `u32` index or `.None` at end of accessor.
+@inline(always)
+pub fn IndexCursor.next(mut c: IndexCursor) -> Option<u32> {
+    if c.idx >= c.count { return .None }
+    let cur_i: u64 = c.idx
+    c.idx = cur_i + 1u64
+    let v: u32 = if c.has_base {
+        let out: u32 = load_index_at(c.base, c.base_pos, c.comp_type)
+        c.base_pos += c.stride
+        out
+    } else {
+        0u32
+    }
+    if cur_i == c.next_sparse_index {
+        let sp: u64 = c.sparse_pos
+        let elem_sz: u64 = c.comp_type.byte_size()
+        v = load_index_at(c.sparse_val, sp * elem_sz, c.comp_type)
+        let nsp: u64 = sp + 1u64
+        c.sparse_pos = nsp
+        c.next_sparse_index = if nsp < c.sparse_count {
+            let idx_sz: u64 = c.sparse_idx_type.byte_size()
+            load_index_at(c.sparse_idx, nsp * idx_sz, c.sparse_idx_type).to_u64()
+        } else {
+            std.u64.MAX
+        }
+    }
+    .Some(v)
+}
+
+/// Streaming zero-allocation cursor for `VEC3` (`POSITION` / `NORMAL`) accessors.
+pub struct Vec3Cursor {
+    priv base: [u8]
+    priv has_base: bool
+    priv base_pos: u64
+    priv stride: u64
+    priv comp_type: ComponentType
+    priv normalized: bool
+    priv idx: u64
+    priv count: u64
+    priv sparse_idx: [u8]
+    priv sparse_val: [u8]
+    priv sparse_idx_type: ComponentType
+    priv sparse_pos: u64
+    priv sparse_count: u64
+    priv next_sparse_index: u64
+}
+
+/// Opens a zero-allocation `Vec3Cursor` for `accessor_idx` over `buffer_data`.
+pub fn open_vec3_cursor(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec3Cursor from { buffer_data } fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Vec3, true, buffer_data.len())?
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+    let first_sparse: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    Vec3Cursor {
+        base,
+        has_base: plan.has_base,
+        base_pos: 0u64,
+        stride: plan.stride,
+        comp_type: plan.comp_type,
+        normalized: plan.normalized,
+        idx: 0u64,
+        count: plan.count,
+        sparse_idx: s_idx,
+        sparse_val: s_val,
+        sparse_idx_type: plan.sparse_idx_type,
+        sparse_pos: 0u64,
+        sparse_count: plan.sparse_count,
+        next_sparse_index: first_sparse,
+    }
+}
+
+/// Returns remaining unread element count.
+@inline(always)
+pub fn Vec3Cursor.remaining(c: Vec3Cursor) -> u64 {
+    c.count - c.idx
+}
+
+/// Returns the next `[f32; 3]` vector or `.None` at end of accessor.
+@inline(always)
+pub fn Vec3Cursor.next(mut c: Vec3Cursor) -> Option<[f32; 3]> {
+    if c.idx >= c.count { return .None }
+    let cur_i: u64 = c.idx
+    c.idx = cur_i + 1u64
+    let v: [f32; 3] = if c.has_base {
+        let out: [f32; 3] = load_vec3_at(c.base, c.base_pos, c.comp_type, c.normalized)
+        c.base_pos += c.stride
+        out
+    } else {
+        [0.0f32, 0.0f32, 0.0f32]
+    }
+    if cur_i == c.next_sparse_index {
+        let sp: u64 = c.sparse_pos
+        let elem_sz: u64 = c.comp_type.byte_size() * 3u64
+        v = load_vec3_at(c.sparse_val, sp * elem_sz, c.comp_type, c.normalized)
+        let nsp: u64 = sp + 1u64
+        c.sparse_pos = nsp
+        c.next_sparse_index = if nsp < c.sparse_count {
+            let idx_sz: u64 = c.sparse_idx_type.byte_size()
+            load_index_at(c.sparse_idx, nsp * idx_sz, c.sparse_idx_type).to_u64()
+        } else {
+            std.u64.MAX
+        }
+    }
+    .Some(v)
+}
+
+/// Streaming zero-allocation cursor for `VEC2` (`TEXCOORD`) accessors.
+pub struct Vec2Cursor {
+    priv base: [u8]
+    priv has_base: bool
+    priv base_pos: u64
+    priv stride: u64
+    priv comp_type: ComponentType
+    priv normalized: bool
+    priv idx: u64
+    priv count: u64
+    priv sparse_idx: [u8]
+    priv sparse_val: [u8]
+    priv sparse_idx_type: ComponentType
+    priv sparse_pos: u64
+    priv sparse_count: u64
+    priv next_sparse_index: u64
+}
+
+/// Opens a zero-allocation `Vec2Cursor` for `accessor_idx` over `buffer_data`.
+pub fn open_vec2_cursor(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec2Cursor from { buffer_data } fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Vec2, true, buffer_data.len())?
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+    let first_sparse: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    Vec2Cursor {
+        base,
+        has_base: plan.has_base,
+        base_pos: 0u64,
+        stride: plan.stride,
+        comp_type: plan.comp_type,
+        normalized: plan.normalized,
+        idx: 0u64,
+        count: plan.count,
+        sparse_idx: s_idx,
+        sparse_val: s_val,
+        sparse_idx_type: plan.sparse_idx_type,
+        sparse_pos: 0u64,
+        sparse_count: plan.sparse_count,
+        next_sparse_index: first_sparse,
+    }
+}
+
+/// Returns the next `[f32; 2]` vector or `.None` at end of accessor.
+@inline(always)
+pub fn Vec2Cursor.next(mut c: Vec2Cursor) -> Option<[f32; 2]> {
+    if c.idx >= c.count { return .None }
+    let cur_i: u64 = c.idx
+    c.idx = cur_i + 1u64
+    let v: [f32; 2] = if c.has_base {
+        let out: [f32; 2] = load_vec2_at(c.base, c.base_pos, c.comp_type, c.normalized)
+        c.base_pos += c.stride
+        out
+    } else {
+        [0.0f32, 0.0f32]
+    }
+    if cur_i == c.next_sparse_index {
+        let sp: u64 = c.sparse_pos
+        let elem_sz: u64 = c.comp_type.byte_size() * 2u64
+        v = load_vec2_at(c.sparse_val, sp * elem_sz, c.comp_type, c.normalized)
+        let nsp: u64 = sp + 1u64
+        c.sparse_pos = nsp
+        c.next_sparse_index = if nsp < c.sparse_count {
+            let idx_sz: u64 = c.sparse_idx_type.byte_size()
+            load_index_at(c.sparse_idx, nsp * idx_sz, c.sparse_idx_type).to_u64()
+        } else {
+            std.u64.MAX
+        }
+    }
+    .Some(v)
+}
+
+/// Streaming zero-allocation cursor for `VEC4` (`TANGENT` / `COLOR` / `WEIGHTS`) accessors.
+pub struct Vec4Cursor {
+    priv base: [u8]
+    priv has_base: bool
+    priv base_pos: u64
+    priv stride: u64
+    priv comp_type: ComponentType
+    priv normalized: bool
+    priv idx: u64
+    priv count: u64
+    priv sparse_idx: [u8]
+    priv sparse_val: [u8]
+    priv sparse_idx_type: ComponentType
+    priv sparse_pos: u64
+    priv sparse_count: u64
+    priv next_sparse_index: u64
+}
+
+/// Opens a zero-allocation `Vec4Cursor` for `accessor_idx` over `buffer_data`.
+pub fn open_vec4_cursor(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec4Cursor from { buffer_data } fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Vec4, true, buffer_data.len())?
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+    let first_sparse: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    Vec4Cursor {
+        base,
+        has_base: plan.has_base,
+        base_pos: 0u64,
+        stride: plan.stride,
+        comp_type: plan.comp_type,
+        normalized: plan.normalized,
+        idx: 0u64,
+        count: plan.count,
+        sparse_idx: s_idx,
+        sparse_val: s_val,
+        sparse_idx_type: plan.sparse_idx_type,
+        sparse_pos: 0u64,
+        sparse_count: plan.sparse_count,
+        next_sparse_index: first_sparse,
+    }
+}
+
+/// Returns the next `[f32; 4]` vector or `.None` at end of accessor.
+@inline(always)
+pub fn Vec4Cursor.next(mut c: Vec4Cursor) -> Option<[f32; 4]> {
+    if c.idx >= c.count { return .None }
+    let cur_i: u64 = c.idx
+    c.idx = cur_i + 1u64
+    let v: [f32; 4] = if c.has_base {
+        let out: [f32; 4] = load_vec4_at(c.base, c.base_pos, c.comp_type, c.normalized)
+        c.base_pos += c.stride
+        out
+    } else {
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    if cur_i == c.next_sparse_index {
+        let sp: u64 = c.sparse_pos
+        let elem_sz: u64 = c.comp_type.byte_size() * 4u64
+        v = load_vec4_at(c.sparse_val, sp * elem_sz, c.comp_type, c.normalized)
+        let nsp: u64 = sp + 1u64
+        c.sparse_pos = nsp
+        c.next_sparse_index = if nsp < c.sparse_count {
+            let idx_sz: u64 = c.sparse_idx_type.byte_size()
+            load_index_at(c.sparse_idx, nsp * idx_sz, c.sparse_idx_type).to_u64()
+        } else {
+            std.u64.MAX
+        }
+    }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// Collecting typed geometry readers
+// ---------------------------------------------------------------------------
+
+/// Reads all indices from `accessor_idx` (`U8`, `U16`, or `U32`) into a `Vec<u32>`.
+pub fn read_indices_u32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<u32> fails { GltfError } {
+    let cur: IndexCursor = open_index_cursor(doc, accessor_idx, buffer_data)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(cur.remaining())
+    loop {
+        let .Some(v) = cur.next() else { break }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads all `SCALAR` float values from `accessor_idx` into a `Vec<f32>`.
+pub fn read_scalar_f32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<f32> fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Scalar, true, buffer_data.len())?
+    let out: Vec<f32> = Vec.with_capacity<f32>(plan.count)
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+
+    let sp: u64 = 0u64
+    let next_sp: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    let elem_sz: u64 = plan.comp_type.byte_size()
+    let idx_sz: u64 = plan.sparse_idx_type.byte_size()
+
+    let i: u64 = 0u64
+    let bpos: u64 = 0u64
+    while i < plan.count {
+        let v: f32 = if plan.has_base {
+            let x: f32 = load_component_f32(base, bpos, plan.comp_type, plan.normalized)
+            bpos += plan.stride
+            x
+        } else {
+            0.0f32
+        }
+        if i == next_sp {
+            v = load_component_f32(s_val, sp * elem_sz, plan.comp_type, plan.normalized)
+            sp += 1u64
+            next_sp = if sp < plan.sparse_count {
+                load_index_at(s_idx, sp * idx_sz, plan.sparse_idx_type).to_u64()
+            } else {
+                std.u64.MAX
+            }
+        }
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+/// Reads all `VEC2` (`TEXCOORD`) elements from `accessor_idx` into a `Vec<[f32; 2]>`.
+pub fn read_vec2_f32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<[f32; 2]> fails { GltfError } {
+    let cur: Vec2Cursor = open_vec2_cursor(doc, accessor_idx, buffer_data)?
+    let out: Vec<[f32; 2]> = Vec.with_capacity<[f32; 2]>(doc.accessors[accessor_idx.to_u64()].count)
+    loop {
+        let .Some(v) = cur.next() else { break }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads all `VEC3` (`POSITION` / `NORMAL`) elements from `accessor_idx` into a `Vec<[f32; 3]>`.
+pub fn read_vec3_f32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<[f32; 3]> fails { GltfError } {
+    let cur: Vec3Cursor = open_vec3_cursor(doc, accessor_idx, buffer_data)?
+    let out: Vec<[f32; 3]> = Vec.with_capacity<[f32; 3]>(cur.remaining())
+    loop {
+        let .Some(v) = cur.next() else { break }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads all `VEC4` (`TANGENT` / `COLOR` / `WEIGHTS`) elements from `accessor_idx` into a `Vec<[f32; 4]>`.
+pub fn read_vec4_f32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<[f32; 4]> fails { GltfError } {
+    let cur: Vec4Cursor = open_vec4_cursor(doc, accessor_idx, buffer_data)?
+    let out: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(doc.accessors[accessor_idx.to_u64()].count)
+    loop {
+        let .Some(v) = cur.next() else { break }
+        out.push(v)
+    }
+    out
+}
+
+/// Reads all `MAT4` `F32` elements (e.g., `inverseBindMatrices`) from `accessor_idx` into a `Vec<[f32; 16]>`.
+pub fn read_mat4_f32(
+    doc: GltfDocument,
+    accessor_idx: u32,
+    buffer_data: [u8],
+) -> Vec<[f32; 16]> fails { GltfError } {
+    let plan: AccessorViewPlan = plan_accessor_view(doc, accessor_idx, .Mat4, false, buffer_data.len())?
+    let out: Vec<[f32; 16]> = Vec.with_capacity<[f32; 16]>(plan.count)
+    let base: [u8] = if plan.has_base { buffer_data[plan.base_start..plan.base_end] } else { buffer_data[0u64..0u64] }
+    let s_idx: [u8] = if plan.has_sparse { buffer_data[plan.sparse_idx_start..plan.sparse_idx_end] } else { buffer_data[0u64..0u64] }
+    let s_val: [u8] = if plan.has_sparse { buffer_data[plan.sparse_val_start..plan.sparse_val_end] } else { buffer_data[0u64..0u64] }
+
+    let sp: u64 = 0u64
+    let next_sp: u64 = if plan.has_sparse && plan.sparse_count > 0u64 {
+        load_index_at(s_idx, 0u64, plan.sparse_idx_type).to_u64()
+    } else {
+        std.u64.MAX
+    }
+    let idx_sz: u64 = plan.sparse_idx_type.byte_size()
+
+    let i: u64 = 0u64
+    let bpos: u64 = 0u64
+    while i < plan.count {
+        let m: [f32; 16] = [0.0f32; 16]
+        if plan.has_base {
+            let k: u64 = 0u64
+            while k < 16u64 {
+                m[k] = load_f32_le(base, bpos + k * 4u64)
+                k += 1u64
+            }
+            bpos += plan.stride
+        }
+        if i == next_sp {
+            let soff: u64 = sp * 64u64
+            let k: u64 = 0u64
+            while k < 16u64 {
+                m[k] = load_f32_le(s_val, soff + k * 4u64)
+                k += 1u64
+            }
+            sp += 1u64
+            next_sp = if sp < plan.sparse_count {
+                load_index_at(s_idx, sp * idx_sz, plan.sparse_idx_type).to_u64()
+            } else {
+                std.u64.MAX
+            }
+        }
+        out.push(m)
+        i += 1u64
+    }
+    out
+}
+
+/// Resolves binary bytes for `doc.buffers[buffer_idx]` from either the GLB `bin` chunk
+/// (when `buffer_idx == 0` and `uri` is absent) or an embedded `data:...;base64,...` URI.
+pub fn resolve_buffer_bytes(
+    doc: GltfDocument,
+    buffer_idx: u32,
+    bin: Option<[u8]>,
+) -> Vec<u8> fails { GltfError } {
+    if buffer_idx.to_u64() >= doc.buffers.len() {
+        fail GltfError.IndexOutOfBounds {
+            section: .Root,
+            index: 0u32,
+            target: .Buffer,
+            ref_index: buffer_idx,
+        }
+    }
+    let buf: view Buffer = doc.buffers[buffer_idx.to_u64()]
+    match buf.uri {
+        .None => {
+            if buffer_idx != 0u32 {
+                fail GltfError.MissingBufferData { buffer: buffer_idx }
+            }
+            let .Some(b) = bin else {
+                fail GltfError.MissingBufferData { buffer: 0u32 }
+            }
+            if b.len() < buf.byte_length {
+                fail GltfError.BufferTooShort {
+                    buffer: 0u32,
+                    expected: buf.byte_length,
+                    actual: b.len(),
+                }
+            }
+            b[0u64..buf.byte_length].to_vec()
+        },
+        .Some(u) => {
+            if !u.starts_with("data:") {
+                fail GltfError.MissingBufferData { buffer: buffer_idx }
+            }
+            let decoded: Vec<u8> = decode_data_uri(u)?
+            if decoded.len() < buf.byte_length {
+                fail GltfError.BufferTooShort {
+                    buffer: buffer_idx,
+                    expected: buf.byte_length,
+                    actual: decoded.len(),
+                }
+            }
+            decoded
+        },
+    }
+}

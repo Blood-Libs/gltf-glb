@@ -1,0 +1,117 @@
+/// Error taxonomy for Khronos glTF 2.0 and Binary glTF (GLB) parsing,
+/// structural validation, binary accessor reading, and encoding.
+///
+/// All error values are `@derive(Copy, Eq, Show)` and allocate zero heap memory
+/// so zero-copy GLB parsing and `@budget(max_heap_allocs: 0)` tests remain
+/// completely allocation-free even on failure paths.
+namespace gltf_glb
+
+/// Document section associated with a parse or validation diagnostic.
+@derive(Copy, Eq, Show)
+pub enum Section {
+    Root
+    Asset
+    Scene
+    Node
+    Mesh
+    Primitive
+    Accessor
+    BufferView
+    Buffer
+    Material
+    Texture
+    Sampler
+    Image
+    Camera
+    Skin
+    Animation
+    Channel
+    AnimSampler
+    Sparse
+}
+
+/// Recoverable failure modes across GLB framing, glTF JSON parsing, structural
+/// validation, data URI decoding, accessor geometry reading, and GLB writing.
+@derive(Copy, Eq, Show)
+pub enum GltfError {
+    /// Input ended before the expected byte count was available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// GLB magic header bytes did not equal `0x46546C67` (`"glTF"`).
+    InvalidMagic { pub magic: u32 }
+    /// GLB header version was not `2`.
+    UnsupportedGlbVersion { pub version: u32 }
+    /// Declared GLB total byte length was `< 12`, unaligned, or exceeded input slice length.
+    InvalidGlbLength { pub declared: u32, pub actual: u64 }
+    /// GLB chunk length was not a multiple of 4 bytes.
+    UnalignedChunk { pub offset: u64, pub length: u32 }
+    /// GLB file lacked a mandatory leading `JSON` chunk.
+    MissingJsonChunk
+    /// GLB chunk appeared with an unexpected chunk type (e.g., first chunk not JSON or misplaced BIN).
+    InvalidChunkType { pub chunk_type: u32, pub offset: u64 }
+    /// GLB chunk declared length exceeded remaining bytes within the declared GLB length.
+    ChunkLengthOutOfBounds { pub offset: u64, pub declared: u32, pub remaining: u64 }
+    /// GLB contained more than one `BIN` chunk or a `BIN` chunk after chunk index 1.
+    DuplicateBinChunk { pub offset: u64 }
+    /// Malformed RFC 8259 JSON syntax or unexpected JSON value type at byte `offset`.
+    JsonSyntax { pub offset: u64 }
+    /// Required glTF 2.0 property was missing in `section[index]`.
+    MissingRequiredField { pub section: Section, pub index: u32 }
+    /// Integer enum value (GL enum / mode / componentType / filter / wrap / target) was invalid.
+    InvalidEnumValue { pub section: Section, pub index: u32, pub value: u32 }
+    /// String enum value (accessor type, alphaMode, camera type, interpolation, path) was invalid.
+    InvalidEnumString { pub section: Section, pub index: u32 }
+    /// Fixed-length numeric array (vec3, vec4, mat4) had wrong element count.
+    InvalidArrayLength { pub section: Section, pub index: u32, pub expected: u32, pub got: u32 }
+    /// Mesh primitive attribute semantic name was not a valid glTF 2.0 semantic.
+    InvalidAttributeSemantic { pub mesh: u32, pub primitive: u32 }
+    /// Unsupported glTF `asset.version` or `asset.minVersion` (expected major version 2, minVersion <= 2.0).
+    UnsupportedVersion
+    /// Document listed an unsupported extension in `extensionsRequired`.
+    UnsupportedRequiredExtension { pub index: u32 }
+    /// Cross-reference index from `section[index]` into `target[ref_index]` was out of bounds.
+    IndexOutOfBounds { pub section: Section, pub index: u32, pub target: Section, pub ref_index: u32 }
+    /// Cycle detected in the node parent-child hierarchy starting at `node`.
+    NodeCycle { pub node: u32 }
+    /// Node specified both `matrix` and one or more TRS (`translation`/`rotation`/`scale`) properties.
+    NodeMatrixAndTrs { pub node: u32 }
+    /// Node was referenced as a child by more than one parent node.
+    NodeMultipleParents { pub node: u32 }
+    /// BufferView byte range `[byteOffset, byteOffset + byteLength)` exceeded its parent buffer's `byteLength`.
+    BufferViewOutOfBounds { pub buffer_view: u32, pub end: u64, pub buffer_len: u64 }
+    /// BufferView `byteStride` was outside `4..=252` or not a multiple of 4.
+    InvalidByteStride { pub buffer_view: u32, pub stride: u64 }
+    /// Accessor byte span exceeded its parent `bufferView.byteLength`.
+    AccessorOutOfBounds { pub accessor: u32, pub needed: u64, pub view_len: u64 }
+    /// Accessor offset, view offset, or stride violated `componentType` alignment rules.
+    AccessorAlignment { pub accessor: u32, pub offset: u64, pub align: u64 }
+    /// BufferView `byteStride` was smaller than the accessor's element byte size.
+    AccessorStrideTooSmall { pub accessor: u32, pub stride: u64, pub elem_size: u64 }
+    /// Sparse accessor definition violated glTF 2.0 constraints (count, index type, or bounds).
+    AccessorSparseInvalid { pub accessor: u32 }
+    /// Mesh primitive lacked a `POSITION` attribute or valid `[min, max]` bounds on `POSITION`.
+    AccessorMissingBounds { pub mesh: u32, pub primitive: u32, pub accessor: u32 }
+    /// Camera definition failed projection-specific constraints (e.g., `znear <= 0`, `zfar <= znear`, missing sub-object).
+    InvalidCamera { pub camera: u32 }
+    /// Image definition violated the `uri` XOR `bufferView` + `mimeType` rule.
+    InvalidImage { pub image: u32 }
+    /// Animation definition violated sampler/channel/target constraints (or animated a node with `matrix`).
+    InvalidAnimation { pub animation: u32, pub detail: u32 }
+    /// Skin definition had empty joints or incompatible `inverseBindMatrices` accessor.
+    InvalidSkin { pub skin: u32 }
+    /// Texture definition missed a valid `source` image index.
+    InvalidTexture { pub texture: u32 }
+    /// Material definition had invalid numeric parameter (e.g. negative `alphaCutoff`).
+    InvalidMaterial { pub material: u32 }
+    /// Buffer `uri` was not a valid base64 `data:` URI.
+    InvalidDataUri { pub offset: u64 }
+    /// Base64 payload inside a `data:` URI was malformed.
+    InvalidBase64 { pub offset: u64 }
+    /// Required binary buffer data was missing when reading an accessor.
+    MissingBufferData { pub buffer: u32 }
+    /// Provided binary buffer slice was shorter than required by the buffer or accessor.
+    BufferTooShort { pub buffer: u32, pub expected: u64, pub actual: u64 }
+    /// Accessor `componentType` or `type` was incompatible with the requested typed reader.
+    IncompatibleAccessorType { pub accessor: u32 }
+    /// Size or byte offset arithmetic overflowed `u32`/`u64`.
+    IntegerOverflow
+}

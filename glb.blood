@@ -1,0 +1,272 @@
+/// Zero-copy Binary glTF (GLB 2.0) container parser and encoder.
+///
+/// Implements Section 4.4 of the Khronos glTF 2.0 specification:
+/// - 12-byte little-endian header: `magic = 0x46546C67` (`"glTF"`), `version = 2`, `length`.
+/// - 4-byte aligned chunks: mandatory chunk 0 `JSON` (`0x4E4F534A`), optional chunk 1
+///   `BIN\0` (`0x004E4942`), and safe skipping of any unknown trailing chunk types.
+/// - `parse_glb` and `parse_glb_spans` perform zero heap allocations.
+namespace gltf_glb
+
+/// Little-endian magic number for Binary glTF (`"glTF"` = `0x46546C67`).
+pub const GLB_MAGIC: u32 = 0x4654_6C67u32
+/// Supported Binary glTF container version (`2`).
+pub const GLB_VERSION: u32 = 2u32
+/// Byte length of the GLB file header.
+pub const GLB_HEADER_LEN: u64 = 12u64
+/// Byte length of each GLB chunk header (`chunkLength` + `chunkType`).
+pub const CHUNK_HEADER_LEN: u64 = 8u64
+/// Little-endian chunk type identifier for the JSON chunk (`"JSON"` = `0x4E4F534A`).
+pub const CHUNK_TYPE_JSON: u32 = 0x4E4F_534Au32
+/// Little-endian chunk type identifier for the BIN chunk (`"BIN\0"` = `0x004E4942`).
+pub const CHUNK_TYPE_BIN: u32 = 0x004E_4942u32
+
+/// Decoded 12-byte GLB container header.
+@derive(Copy, Eq, Show)
+pub struct GlbHeader {
+    pub magic: u32
+    pub version: u32
+    pub length: u32
+}
+
+/// Byte span `(start, len)` inside an input buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Zero-copy span offsets of a parsed GLB container (`Copy`, zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct GlbSpans {
+    pub header: GlbHeader
+    pub json: ByteSpan
+    pub bin: Option<ByteSpan>
+    pub unknown_chunks: u32
+}
+
+/// Zero-copy view into a parsed GLB container borrowing directly from input bytes.
+@derive(Copy)
+pub struct GlbView {
+    pub header: GlbHeader
+    pub json: [u8]
+    pub bin: Option<[u8]>
+    pub unknown_chunks: u32
+}
+
+/// Returns `true` if `bytes` begins with the 4-byte GLB magic `"glTF"`.
+@inline
+pub fn is_glb(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64 && std.bytes.load_u32_le(bytes, 0u64) == GLB_MAGIC
+}
+
+/// Aligns `n` upward to the next multiple of 4 bytes, failing on `u64` overflow.
+@inline
+priv fn align4_u64(n: u64) -> u64 fails { GltfError } {
+    let rem: u64 = n & 3u64
+    if rem == 0u64 {
+        n
+    } else {
+        let pad: u64 = 4u64 - rem
+        if n > std.u64.MAX - pad {
+            fail GltfError.IntegerOverflow
+        }
+        n + pad
+    }
+}
+
+/// Parses a GLB 2.0 header and chunk table into byte offsets without copying or allocating.
+pub fn parse_glb_spans(bytes: [u8]) -> GlbSpans fails { GltfError } {
+    let total_avail: u64 = bytes.len()
+    if total_avail < GLB_HEADER_LEN {
+        fail GltfError.UnexpectedEof { offset: 0u64, needed: GLB_HEADER_LEN }
+    }
+
+    let magic: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != GLB_MAGIC {
+        fail GltfError.InvalidMagic { magic }
+    }
+
+    let version: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    if version != GLB_VERSION {
+        fail GltfError.UnsupportedGlbVersion { version }
+    }
+
+    let length_u32: u32 = std.bytes.load_u32_le(bytes, 8u64)
+    let length: u64 = length_u32.to_u64()
+    if length < GLB_HEADER_LEN || length > total_avail || (length & 3u64) != 0u64 {
+        fail GltfError.InvalidGlbLength { declared: length_u32, actual: total_avail }
+    }
+
+    let header: GlbHeader = GlbHeader { magic, version, length: length_u32 }
+
+    // Chunk 0: mandatory JSON chunk
+    let pos: u64 = GLB_HEADER_LEN
+    if length - pos < CHUNK_HEADER_LEN {
+        fail GltfError.MissingJsonChunk
+    }
+    let json_len_u32: u32 = std.bytes.load_u32_le(bytes, pos)
+    let json_type: u32 = std.bytes.load_u32_le(bytes, pos + 4u64)
+    if json_type != CHUNK_TYPE_JSON {
+        fail GltfError.InvalidChunkType { chunk_type: json_type, offset: pos }
+    }
+    let json_len: u64 = json_len_u32.to_u64()
+    if (json_len & 3u64) != 0u64 {
+        fail GltfError.UnalignedChunk { offset: pos, length: json_len_u32 }
+    }
+    let json_start: u64 = pos + CHUNK_HEADER_LEN
+    let rem_after_json_hdr: u64 = length - json_start
+    if json_len > rem_after_json_hdr {
+        fail GltfError.ChunkLengthOutOfBounds {
+            offset: pos,
+            declared: json_len_u32,
+            remaining: rem_after_json_hdr,
+        }
+    }
+    let json_span: ByteSpan = ByteSpan { start: json_start, len: json_len }
+    pos = json_start + json_len
+
+    // Subsequent chunks: optional BIN chunk at chunk index 1; safely skip unknown chunks
+    let bin_span: Option<ByteSpan> = .None
+    let chunk_idx: u32 = 1u32
+    let unknown_chunks: u32 = 0u32
+
+    while pos < length {
+        let rem: u64 = length - pos
+        if rem < CHUNK_HEADER_LEN {
+            fail GltfError.UnexpectedEof { offset: pos, needed: CHUNK_HEADER_LEN }
+        }
+        let clen_u32: u32 = std.bytes.load_u32_le(bytes, pos)
+        let ctype: u32 = std.bytes.load_u32_le(bytes, pos + 4u64)
+        let clen: u64 = clen_u32.to_u64()
+        if (clen & 3u64) != 0u64 {
+            fail GltfError.UnalignedChunk { offset: pos, length: clen_u32 }
+        }
+        let data_start: u64 = pos + CHUNK_HEADER_LEN
+        let data_rem: u64 = length - data_start
+        if clen > data_rem {
+            fail GltfError.ChunkLengthOutOfBounds {
+                offset: pos,
+                declared: clen_u32,
+                remaining: data_rem,
+            }
+        }
+
+        if ctype == CHUNK_TYPE_BIN {
+            if chunk_idx != 1u32 || bin_span.is_some() {
+                fail GltfError.DuplicateBinChunk { offset: pos }
+            }
+            bin_span = .Some(ByteSpan { start: data_start, len: clen })
+        } else if ctype == CHUNK_TYPE_JSON {
+            fail GltfError.InvalidChunkType { chunk_type: ctype, offset: pos }
+        } else {
+            // Khronos glTF 2.0 spec 4.4.2: decoders MUST ignore unknown chunk types safely.
+            unknown_chunks += 1u32
+        }
+
+        pos = data_start + clen
+        chunk_idx += 1u32
+    }
+
+    GlbSpans {
+        header,
+        json: json_span,
+        bin: bin_span,
+        unknown_chunks,
+    }
+}
+
+/// Parses a GLB 2.0 container returning zero-copy slices borrowing directly from `bytes`.
+/// Performs zero heap allocations.
+pub fn parse_glb(bytes: [u8]) -> GlbView from { bytes } fails { GltfError } {
+    let spans: GlbSpans = parse_glb_spans(bytes)?
+    let json_slice: [u8] = bytes[spans.json.start..spans.json.start + spans.json.len]
+    let bin_slice: Option<[u8]> = match spans.bin {
+        .Some(bs) => .Some(bytes[bs.start..bs.start + bs.len]),
+        .None => .None,
+    }
+    GlbView {
+        header: spans.header,
+        json: json_slice,
+        bin: bin_slice,
+        unknown_chunks: spans.unknown_chunks,
+    }
+}
+
+/// Appends a GLB 2.0 binary container wrapping `json` and optional `bin` into `out`,
+/// applying spec-required 4-byte alignment padding (`0x20` for JSON, `0x00` for BIN).
+pub fn encode_glb_into(
+    json: [u8],
+    bin: Option<[u8]>,
+    mut out: std.bytes.Bytes,
+) fails { GltfError } {
+    let json_raw_len: u64 = json.len()
+    let json_padded: u64 = align4_u64(json_raw_len)?
+    let json_pad: u64 = json_padded - json_raw_len
+
+    let total_len: u64 = GLB_HEADER_LEN + CHUNK_HEADER_LEN + json_padded
+    let has_bin: bool = false
+    let bin_raw_len: u64 = 0u64
+    let bin_padded: u64 = 0u64
+    let bin_pad: u64 = 0u64
+
+    if bin is .Some(b) {
+        has_bin = true
+        bin_raw_len = b.len()
+        bin_padded = align4_u64(bin_raw_len)?
+        bin_pad = bin_padded - bin_raw_len
+        if total_len > std.u64.MAX - (CHUNK_HEADER_LEN + bin_padded) {
+            fail GltfError.IntegerOverflow
+        }
+        total_len = total_len + CHUNK_HEADER_LEN + bin_padded
+    }
+
+    if total_len > std.u32.MAX.to_u64() {
+        fail GltfError.IntegerOverflow
+    }
+
+    out.reserve(total_len)
+    // 12-byte GLB header
+    out.push_u32_le(GLB_MAGIC)
+    out.push_u32_le(GLB_VERSION)
+    out.push_u32_le(total_len.to_u32())
+
+    // JSON chunk header + payload + 0x20 space padding
+    out.push_u32_le(json_padded.to_u32())
+    out.push_u32_le(CHUNK_TYPE_JSON)
+    if json_raw_len > 0u64 {
+        out.push_bytes(json)
+    }
+    let pi: u64 = 0u64
+    while pi < json_pad {
+        out.push_byte(0x20u8)
+        pi += 1u64
+    }
+
+    // Optional BIN chunk header + payload + 0x00 zero padding
+    if has_bin {
+        if bin is .Some(b) {
+            out.push_u32_le(bin_padded.to_u32())
+            out.push_u32_le(CHUNK_TYPE_BIN)
+            if bin_raw_len > 0u64 {
+                out.push_bytes(b)
+            }
+            let bi: u64 = 0u64
+            while bi < bin_pad {
+                out.push_byte(0x00u8)
+                bi += 1u64
+            }
+        }
+    }
+}
+
+/// Encodes `json` and optional `bin` into a newly allocated GLB 2.0 `Vec<u8>`.
+pub fn encode_glb(json: [u8], bin: Option<[u8]>) -> Vec<u8> fails { GltfError } {
+    let est: u64 = GLB_HEADER_LEN + CHUNK_HEADER_LEN + json.len() + 4u64
+    let extra: u64 = match bin {
+        .Some(b) => CHUNK_HEADER_LEN + b.len() + 4u64,
+        .None => 0u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est + extra)
+    encode_glb_into(json, bin, mut out)?
+    out.into_vec()
+}

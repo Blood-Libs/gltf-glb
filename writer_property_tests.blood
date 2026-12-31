@@ -1,0 +1,287 @@
+/// Round-trip writer tests, `std.Tape` property tests, and zero-trap fuzzing
+/// for Khronos glTF 2.0 + GLB parsing, validation, and serialization.
+namespace gltf_glb
+
+priv fn draw_bytes_tape(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn draw_ident(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte((97u64 + t.pick(26u64)).to_u8())
+        i += 1u64
+    }
+    b.into_str() ?? "n"
+}
+
+priv fn draw_dyadic(mut t: std.Tape) -> f64 {
+    let k: i64 = t.pick(17u64).to_i64() - 8i64
+    k.to_f64() * 0.25
+}
+
+priv fn prop_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "writer_full_document_json_and_glb_roundtrip" {
+    let bin: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 3 vertices (36 bytes) + 3 u16 indices (6 bytes) + 2B pad + 1 MAT4 (64B) + 2 scalar times (8B) + 2 vec3 outputs (24B) = 140 bytes
+    let vi: u64 = 0u64
+    while vi < 9u64 {
+        bin.push_u32_le(std.f32.to_bits(vi.to_f32() * 0.5f32))
+        vi += 1u64
+    }
+    bin.push_u16_le(0u16); bin.push_u16_le(1u16); bin.push_u16_le(2u16); bin.push_u16_le(0u16)
+    let mi: u64 = 0u64
+    while mi < 16u64 {
+        let v: f32 = if mi == 0u64 || mi == 5u64 || mi == 10u64 || mi == 15u64 { 1.0f32 } else { 0.0f32 }
+        bin.push_u32_le(std.f32.to_bits(v))
+        mi += 1u64
+    }
+    bin.push_u32_le(std.f32.to_bits(0.0f32))
+    bin.push_u32_le(std.f32.to_bits(1.0f32))
+    let oi: u64 = 0u64
+    while oi < 6u64 {
+        bin.push_u32_le(std.f32.to_bits(oi.to_f32() * 0.25f32))
+        oi += 1u64
+    }
+    assert bin.len() == 140u64
+
+    let doc: GltfDocument = GltfDocument.empty()
+    doc.asset.generator = .Some("gltf_glb-writer")
+    doc.asset.copyright = .Some("Blood-Libs")
+    doc.scene = .Some(0u32)
+    doc.scenes.push(Scene { nodes: [0u32], name: .Some("World") })
+
+    let n0: Node = Node.empty()
+    n0.name = .Some("Parent")
+    n0.children = [1u32]
+    n0.translation = .Some([1.0, 2.0, -0.5])
+    n0.rotation = .Some([0.0, 0.0, 0.0, 1.0])
+    n0.scale = .Some([1.0, 1.0, 1.0])
+    n0.mesh = .Some(0u32)
+    n0.skin = .Some(0u32)
+    doc.nodes.push(move n0)
+
+    let n1: Node = Node.empty()
+    n1.name = .Some("CamNode")
+    n1.camera = .Some(0u32)
+    n1.matrix = .Some(identity_matrix())
+    doc.nodes.push(move n1)
+
+    doc.buffers.push(Buffer { uri: .None, byte_length: 140u64, name: .Some("MainBuf") })
+    doc.buffer_views.push(BufferView { buffer: 0u32, byte_offset: 0u64, byte_length: 36u64, byte_stride: .Some(12u64), target: .Some(.ArrayBuffer), name: .Some("PosBV") })
+    doc.buffer_views.push(BufferView { buffer: 0u32, byte_offset: 36u64, byte_length: 6u64, byte_stride: .None, target: .Some(.ElementArrayBuffer), name: .None })
+    doc.buffer_views.push(BufferView { buffer: 0u32, byte_offset: 44u64, byte_length: 64u64, byte_stride: .None, target: .None, name: .None })
+    doc.buffer_views.push(BufferView { buffer: 0u32, byte_offset: 108u64, byte_length: 8u64, byte_stride: .None, target: .None, name: .None })
+    doc.buffer_views.push(BufferView { buffer: 0u32, byte_offset: 116u64, byte_length: 24u64, byte_stride: .None, target: .None, name: .None })
+
+    doc.accessors.push(Accessor {
+        buffer_view: .Some(0u32), byte_offset: 0u64, component_type: .F32, normalized: false,
+        count: 3u64, accessor_type: .Vec3, min: .Some([0.0, 0.5, 1.0]), max: .Some([3.0, 3.5, 4.0]),
+        sparse: .None, name: .Some("PosAcc"),
+    })
+    doc.accessors.push(Accessor {
+        buffer_view: .Some(1u32), byte_offset: 0u64, component_type: .U16, normalized: false,
+        count: 3u64, accessor_type: .Scalar, min: .None, max: .None, sparse: .None, name: .None,
+    })
+    doc.accessors.push(Accessor {
+        buffer_view: .Some(2u32), byte_offset: 0u64, component_type: .F32, normalized: false,
+        count: 1u64, accessor_type: .Mat4, min: .None, max: .None, sparse: .None, name: .None,
+    })
+    doc.accessors.push(Accessor {
+        buffer_view: .Some(3u32), byte_offset: 0u64, component_type: .F32, normalized: false,
+        count: 2u64, accessor_type: .Scalar, min: .Some([0.0]), max: .Some([1.0]), sparse: .None, name: .None,
+    })
+    doc.accessors.push(Accessor {
+        buffer_view: .Some(4u32), byte_offset: 0u64, component_type: .F32, normalized: false,
+        count: 2u64, accessor_type: .Vec3, min: .None, max: .None, sparse: .None, name: .None,
+    })
+
+    doc.images.push(Image { uri: .Some("albedo.png"), mime_type: .Some("image/png"), buffer_view: .None, name: .Some("Img0") })
+    doc.samplers.push(Sampler { mag_filter: .Some(.Linear), min_filter: .Some(.LinearMipmapNearest), wrap_s: .ClampToEdge, wrap_t: .MirroredRepeat, name: .Some("Smp0") })
+    doc.textures.push(Texture { sampler: .Some(0u32), source: .Some(0u32), name: .Some("Tex0") })
+
+    let mat: Material = Material.default_material()
+    mat.name = .Some("Pbr0")
+    mat.pbr_metallic_roughness.base_color_factor = [0.5, 0.25, 0.75, 1.0]
+    mat.pbr_metallic_roughness.base_color_texture = .Some(TextureInfo { index: 0u32, tex_coord: 0u32 })
+    mat.pbr_metallic_roughness.metallic_factor = 0.5
+    mat.pbr_metallic_roughness.roughness_factor = 0.25
+    mat.normal_texture = .Some(NormalTextureInfo { index: 0u32, tex_coord: 0u32, scale: 0.75 })
+    mat.occlusion_texture = .Some(OcclusionTextureInfo { index: 0u32, tex_coord: 0u32, strength: 0.5 })
+    mat.emissive_factor = [0.25, 0.0, 0.125]
+    mat.alpha_mode = .Blend
+    mat.alpha_cutoff = 0.75
+    mat.double_sided = true
+    doc.materials.push(move mat)
+
+    doc.meshes.push(Mesh {
+        primitives: [Primitive {
+            attributes: [Attribute { semantic: .Position, accessor: 0u32 }],
+            indices: .Some(1u32),
+            material: .Some(0u32),
+            mode: .TriangleStrip,
+            targets: [MorphTarget { position: .Some(0u32), normal: .None, tangent: .None }],
+        }],
+        weights: [0.5],
+        name: .Some("TriMesh"),
+    })
+
+    doc.cameras.push(Camera {
+        projection: .Perspective(PerspectiveCamera { aspect_ratio: .Some(1.5), yfov: 0.75, zfar: .Some(100.0), znear: 0.25 }),
+        name: .Some("Persp0"),
+    })
+    doc.skins.push(Skin { inverse_bind_matrices: .Some(2u32), skeleton: .Some(0u32), joints: [0u32], name: .Some("Skin0") })
+    doc.animations.push(Animation {
+        channels: [AnimationChannel { sampler: 0u32, target: AnimationTarget { node: .Some(0u32), path: .Translation } }],
+        samplers: [AnimationSampler { input: 3u32, interpolation: .Step, output: 4u32 }],
+        name: .Some("Anim0"),
+    })
+
+    validate_with_bin(doc, .Some(bin.view_of()))?
+
+    // JSON round-trip
+    let json_text: str = write_gltf_json(doc)
+    let reparsed_json: GltfDocument = parse_gltf_str(json_text)?
+    validate(reparsed_json)?
+    assert reparsed_json == doc
+
+    // GLB round-trip
+    let glb_bytes: Vec<u8> = write_glb(doc, .Some(bin.view_of()))?
+    let loaded: LoadedGlb = parse_glb_document(glb_bytes.view_of())?
+    validate_with_bin(loaded.document, loaded.bin)?
+    assert loaded.document == doc
+    let .Some(b_out) = loaded.bin else {
+        assert false
+        return
+    }
+    assert prop_slice_eq(b_out, bin.view_of())
+}
+
+test "prop_glb_framing_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let jlen: u64 = t.pick(40u64)
+        let jbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(jlen)
+        let i: u64 = 0u64
+        while i < jlen {
+            // Avoid trailing 0x20 confusion by writing printable ASCII 'a'..'z'
+            jbuf.push_byte((97u64 + t.pick(26u64)).to_u8())
+            i += 1u64
+        }
+        let has_bin: bool = t.pick(2u64) == 1u64
+        let bin_vec: Vec<u8> = if has_bin { draw_bytes_tape(mut t, 48u64) } else { [] }
+        let bin_opt: Option<[u8]> = if has_bin { .Some(bin_vec.view_of()) } else { .None }
+
+        let glb: Vec<u8> = encode_glb(jbuf.view_of(), bin_opt)?
+        assert (glb.len() & 3u64) == 0u64
+        let view: GlbView = parse_glb(glb.view_of())?
+        assert view.header.length.to_u64() == glb.len()
+        assert view.json.len() >= jlen
+        assert prop_slice_eq(view.json[0u64..jlen], jbuf.view_of())
+        let pi: u64 = jlen
+        while pi < view.json.len() {
+            assert view.json[pi] == 0x20u8
+            pi += 1u64
+        }
+        if has_bin {
+            let .Some(b) = view.bin else {
+                assert false
+                return
+            }
+            assert b.len() >= bin_vec.len()
+            assert prop_slice_eq(b[0u64..bin_vec.len()], bin_vec.view_of())
+            let bi: u64 = bin_vec.len()
+            while bi < b.len() {
+                assert b[bi] == 0u8
+                bi += 1u64
+            }
+        } else {
+            assert view.bin.is_none()
+        }
+    }
+}
+
+test "prop_gltf_writer_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..10u64 {
+        let doc: GltfDocument = GltfDocument.empty()
+        doc.asset.generator = .Some(draw_ident(mut t, 8u64))
+        let n_nodes: u64 = 1u64 + t.pick(5u64)
+        let i: u64 = 0u64
+        while i < n_nodes {
+            let nd: Node = Node.empty()
+            nd.name = .Some(draw_ident(mut t, 6u64))
+            if t.pick(2u64) == 0u64 {
+                nd.translation = .Some([draw_dyadic(mut t), draw_dyadic(mut t), draw_dyadic(mut t)])
+                nd.scale = .Some([1.0, 1.0, 1.0])
+            } else {
+                nd.matrix = .Some(identity_matrix())
+            }
+            if i + 1u64 < n_nodes && t.pick(2u64) == 1u64 {
+                nd.children.push((i + 1u64).to_u32())
+            }
+            doc.nodes.push(move nd)
+            i += 1u64
+        }
+        doc.scenes.push(Scene { nodes: [0u32], name: .Some(draw_ident(mut t, 6u64)) })
+        doc.scene = .Some(0u32)
+
+        let mat: Material = Material.default_material()
+        mat.pbr_metallic_roughness.metallic_factor = 0.5
+        mat.pbr_metallic_roughness.roughness_factor = 0.75
+        mat.double_sided = t.pick(2u64) == 1u64
+        doc.materials.push(move mat)
+
+        let glb: Vec<u8> = write_glb(doc, .None)?
+        let loaded: LoadedGlb = parse_glb_document(glb.view_of())?
+        validate_with_bin(loaded.document, loaded.bin)?
+        assert loaded.document == doc
+    }
+}
+
+test "fuzz_untrusted_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ok_runs: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let raw: Vec<u8> = draw_bytes_tape(mut t, 128u64)
+        let s: [u8] = raw.view_of()
+
+        let r1: Result<GlbView, GltfError> = try parse_glb(s)
+        let r2: Result<GltfDocument, GltfError> = try parse_gltf_json(s)
+        let r3: Result<GltfDocument, GltfError> = try parse_gltf_validated(s)
+
+        // Also test mutated GLB header prefix with random tail
+        let mut_glb: std.bytes.Bytes = std.bytes.Bytes.new()
+        mut_glb.push_u32_le(GLB_MAGIC)
+        mut_glb.push_u32_le(2u32)
+        mut_glb.push_u32_le((12u64 + s.len()).to_u32())
+        mut_glb.push_bytes(s)
+        let r4: Result<GltfDocument, GltfError> = try parse_gltf_validated(mut_glb.view_of())
+
+        if (r1.is_ok() || r1.is_err())
+            && (r2.is_ok() || r2.is_err())
+            && (r3.is_ok() || r3.is_err())
+            && (r4.is_ok() || r4.is_err()) {
+            ok_runs += 1u64
+        }
+    }
+    assert ok_runs == 32u64
+}
