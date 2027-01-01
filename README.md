@@ -1,8 +1,18 @@
 # `gltf_glb` — Pure Blood Khronos glTF 2.0 & Binary glTF (GLB) Library
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/gltf-glb@v0.1.0 --name gltf_glb` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/gltf-glb/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/gltf-glb/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/gltf-glb@v0.1.0 --name gltf_glb`
+> **Docs & Benchmarks:** [blood-libs.github.io/gltf-glb/](https://blood-libs.github.io/gltf-glb/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.108 ms | 0.163 ms | **Blood 1.51× faster** |
+| WASM32 `Oz` gz | 62.9 KiB | 102.3 KiB | -39% |
+| Native ELF / RSS | 603.5 KiB / 2480 KiB | 732.8 KiB / 2464 KiB | -18% ELF |
+| LLVM Tests | 29/29 passed (2.15s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, clean-room implementation of the **Khronos glTF 2.0** 3D scene format and **Binary glTF (GLB 2.0)** container in pure **Blood `v0.0.26`**.
 
